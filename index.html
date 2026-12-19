@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="Real-time 3D voxel pseudo path tracing demo designed for older GPUs." />
+  <title>Pseudo Path Tracing 3D · Old GPU Turbo</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="gl-canvas" tabindex="0" aria-label="Real-time voxel pseudo path tracing viewport"></canvas>
+
+  <div id="hud">
+    <!-- Top-left telemetry pill -->
+    <div id="telemetry-pill" class="glass" aria-label="Renderer telemetry">
+      <span class="tel"><span class="tel-label">FPS</span><span class="tel-value" id="tel-fps">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">MS</span><span class="tel-value" id="tel-ms">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">RES</span><span class="tel-value" id="tel-res">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">ACCUM</span><span class="tel-value" id="tel-accum">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">WORLD CACHE:</span><span class="tel-value" id="tel-cache">--</span></span>
+    </div>
+
+    <!-- Top-right collapsible controls -->
+    <aside id="control-panel" class="glass" aria-label="Renderer controls">
+      <div id="panel-head">
+        <div id="panel-title">
+          <span class="dot" aria-hidden="true"></span>
+          <span>Pseudo-PT <span class="dim">/ controls</span></span>
+        </div>
+        <button id="panel-toggle" class="icon-btn" type="button" aria-expanded="true" aria-controls="panel-body" title="Collapse controls (C)">
+          <span aria-hidden="true">&#9662;</span>
+        </button>
+      </div>
+
+      <div id="panel-body">
+        <div class="section-label">Quality &middot; Old GPU Turbo</div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-render-scale">Render Scale</label>
+            <output id="val-render-scale" for="ctrl-render-scale">0.75&times;</output>
+          </div>
+          <input id="ctrl-render-scale" class="slider" type="range" min="0.35" max="1" step="0.05" value="0.75" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-gi-bounces">GI Bounces</label>
+            <output id="val-gi-bounces" for="ctrl-gi-bounces">2</output>
+          </div>
+          <input id="ctrl-gi-bounces" class="slider" type="range" min="1" max="3" step="1" value="2" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-denoise-passes">À-Trous Denoise Passes</label>
+            <output id="val-denoise-passes" for="ctrl-denoise-passes">2</output>
+          </div>
+          <input id="ctrl-denoise-passes" class="slider" type="range" min="0" max="3" step="1" value="2" />
+        </div>
+
+        <label class="toggle-row" for="ctrl-temporal">
+          <span>Temporal Reprojection</span>
+          <input id="ctrl-temporal" class="switch-input" type="checkbox" checked />
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>
+
+        <label class="toggle-row" for="ctrl-dynamic-light">
+          <span>Dynamic Orbiting Light</span>
+          <input id="ctrl-dynamic-light" class="switch-input" type="checkbox" checked />
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>
+
+        <div class="section-label">World Cache</div>
+        <label class="toggle-row" for="ctrl-world-cache">
+          <span>Semi-Baked World Cache</span>
+          <input id="ctrl-world-cache" class="switch-input" type="checkbox" checked />
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>
+        <div class="control">
+          <div class="row"><label for="ctrl-cache-strength">World Cache Strength</label><output id="val-cache-strength" for="ctrl-cache-strength">1.00</output></div>
+          <input id="ctrl-cache-strength" class="slider" type="range" min="0" max="2" step="0.05" value="1" />
+        </div>
+        <div class="control">
+          <div class="row"><label for="ctrl-cache-samples">Max Cache Samples</label><output id="val-cache-samples" for="ctrl-cache-samples">48</output></div>
+          <input id="ctrl-cache-samples" class="slider" type="range" min="16" max="96" step="1" value="48" />
+        </div>
+        <button id="btn-rebake-cache" type="button">Re-bake Cache (R)</button>
+
+        <div class="section-label">Lighting &amp; Exposure</div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-sun-elevation">Sun Elevation</label>
+            <output id="val-sun-elevation" for="ctrl-sun-elevation">45&deg;</output>
+          </div>
+          <input id="ctrl-sun-elevation" class="slider" type="range" min="5" max="90" step="1" value="45" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-sun-azimuth">Sun Azimuth</label>
+            <output id="val-sun-azimuth" for="ctrl-sun-azimuth">35&deg;</output>
+          </div>
+          <input id="ctrl-sun-azimuth" class="slider" type="range" min="0" max="360" step="1" value="35" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-exposure">Exposure</label>
+            <output id="val-exposure" for="ctrl-exposure">1.00</output>
+          </div>
+          <input id="ctrl-exposure" class="slider" type="range" min="0.4" max="2" step="0.01" value="1" />
+        </div>
+
+        <div class="section-label">Debug</div>
+
+        <div class="control">
+          <select id="ctrl-debug-view" class="select" aria-label="Debug view">
+            <option value="0" selected>0: Full Pseudo-PT</option>
+            <option value="1">1: Raw 1-SPP</option>
+            <option value="2">2: Irradiance Only</option>
+            <option value="3">3: Normals</option>
+            <option value="4">4: Depth</option>
+            <option value="5">5: DDA Steps Heatmap</option>
+            <option value="6">6: Split Screen (Raw | Denoised)</option>
+            <option value="7">7: World Cache Only</option>
+            <option value="8">8: Cache Convergence Heatmap</option>
+          </select>
+        </div>
+
+        <div id="row-split" class="control is-hidden">
+          <div class="row">
+            <label for="ctrl-split">Split Position</label>
+            <output id="val-split" for="ctrl-split">50%</output>
+          </div>
+          <input id="ctrl-split" class="slider" type="range" min="0" max="1" step="0.01" value="0.5" />
+        </div>
+
+        <button id="btn-reset-scene" type="button">Reset Scene</button>
+      </div>
+    </aside>
+
+    <!-- Center crosshair -->
+    <div id="crosshair" aria-hidden="true"><span></span></div>
+
+    <!-- Bottom-center hotbar + controls hint -->
+    <div id="bottom-hud">
+      <div id="hotbar" role="toolbar" aria-label="Voxel material hotbar"></div>
+      <div id="controls-hint">
+        <span><kbd>WASD</kbd> move</span>
+        <span><kbd>Space</kbd>/<kbd>Shift</kbd> fly</span>
+        <span><kbd>Drag</kbd> / <kbd>2&times;click</kbd> / <kbd>L</kbd> look</span>
+        <span><kbd>LMB</kbd>/<kbd>F</kbd> break</span>
+        <span><kbd>RMB</kbd>/<kbd>G</kbd> place</span>
+        <span><kbd>1–8</kbd> material</span>
+        <span><kbd>R</kbd> re-bake cache</span>
+        <span><kbd>C</kbd> panel</span>
+        <span><kbd>H</kbd> hide HUD</span>
+      </div>
+    </div>
+
+    <div id="hud-hidden-chip" class="glass"><kbd>H</kbd> show HUD</div>
+  </div>
+
+  <!-- Fatal error overlay (WebGL2 / init failures) -->
+  <div id="error-banner" hidden role="alert">
+    <div class="error-card glass">
+      <h1 id="error-title">WebGL2 unavailable</h1>
+      <p id="error-message"></p>
+      <p id="error-hint" class="dim"></p>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

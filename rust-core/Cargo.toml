@@ -1,0 +1,25 @@
+[package]
+name = "pseudo-pt-rust-core"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Rust/WASM core for the Pseudo Path Tracing 3D voxel renderer: 64^3 VoxelWorld, procedural scene, and Amanatides & Woo 3D DDA raycast."
+license = "MIT"
+authors = ["Pseudo-PT Demo"]
+
+[lib]
+name = "pseudo_pt_rust_core"
+crate-type = ["cdylib", "rlib"]
+
+# Release-sized for wasm32-unknown-unknown. `panic` stays "unwind" for the
+# dev profile so `cargo test` keeps good failure messages; release aborts
+# to shave a few KB off the .wasm.
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+panic = "abort"
