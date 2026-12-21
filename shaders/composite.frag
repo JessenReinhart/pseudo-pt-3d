@@ -5,12 +5,14 @@
 //             7 world cache only, 8 cache convergence heatmap.
 precision highp float;
 precision highp int;
+precision highp sampler3D;
 
 uniform sampler2D uDenoisedRadiance;
 uniform sampler2D uRawRadiance;
 uniform sampler2D uAlbedo;
 uniform sampler2D uNormalDepth;
-uniform sampler2D uWorldCache;
+// Bound in engine.js to the 32x32x32 RGBA16F cacheTex3D (TEXTURE_3D, LINEAR).
+uniform sampler3D uWorldCache;
 uniform int uDebugMode;
 uniform float uSplitX;
 uniform float uExposure;
@@ -24,6 +26,8 @@ layout(location = 0) out vec4 oColor;
 
 in vec2 vUv;
 
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
 vec3 acesFilmic(vec3 x) {
   x = max(x, vec3(0.0));
   const float a = 2.51;
@@ -34,31 +38,38 @@ vec3 acesFilmic(vec3 x) {
   return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
-vec3 toDisplay(vec3 linearColor) {
-  vec3 c = linearColor * uExposure;
-  c = acesFilmic(c);
-  return pow(c, vec3(1.0 / 2.2));
+// Fast sqrt-based sRGB OETF: x^(1/2.2) approximated by sqrt with a small
+// linear correction. Max error ~0.01 display units, no pow().
+vec3 fastGamma(vec3 c) {
+  vec3 s = sqrt(max(c, vec3(0.0)));
+  return clamp(s * (1.0 + 0.15 * (1.0 - s)), 0.0, 1.0);
 }
 
-vec3 sampleFinalColor(vec2 uv) {
+// ACES + gamma applied exactly once per final pixel.
+vec3 toDisplay(vec3 linearColor) {
+  return fastGamma(acesFilmic(linearColor * uExposure));
+}
+
+// Linear remodulated radiance (denoised * albedo unless sky/emissive).
+vec3 sampleLinear(vec2 uv) {
   vec4 den = texture(uDenoisedRadiance, uv);
   vec4 alb = texture(uAlbedo, uv);
-  bool direct = alb.a > 0.5; // sky or emissive: no albedo modulation
-  vec3 lin = direct ? den.rgb : den.rgb * alb.rgb;
-  return toDisplay(lin);
+  return alb.a > 0.5 ? den.rgb : den.rgb * alb.rgb;
 }
 
+// Bounded, monotonic luma for edge detection; keeps FXAA in linear space.
 float fxaaLuma(vec3 c) {
-  return dot(c, vec3(0.299, 0.587, 0.114));
+  float l = dot(max(c, vec3(0.0)), LUMA);
+  return l / (1.0 + l);
 }
 
-// FXAA 3.11-lite: 5-tap contrast check + 2-tap edge blend + 4-tap fallback.
-vec3 applyFXAA(vec2 uv, vec2 invRes) {
-  vec3 rgbM = sampleFinalColor(uv);
-  vec3 rgbNW = sampleFinalColor(uv + invRes * vec2(-1.0, -1.0));
-  vec3 rgbNE = sampleFinalColor(uv + invRes * vec2(1.0, -1.0));
-  vec3 rgbSW = sampleFinalColor(uv + invRes * vec2(-1.0, 1.0));
-  vec3 rgbSE = sampleFinalColor(uv + invRes * vec2(1.0, 1.0));
+// FXAA 3.11-lite in linear radiance. rgbM is the already-fetched center color
+// (no double fetch); the result stays linear and is tonemapped once by caller.
+vec3 applyFXAA(vec2 uv, vec2 invRes, vec3 rgbM) {
+  vec3 rgbNW = sampleLinear(uv + invRes * vec2(-1.0, -1.0));
+  vec3 rgbNE = sampleLinear(uv + invRes * vec2(1.0, -1.0));
+  vec3 rgbSW = sampleLinear(uv + invRes * vec2(-1.0, 1.0));
+  vec3 rgbSE = sampleLinear(uv + invRes * vec2(1.0, 1.0));
   float lumaM = fxaaLuma(rgbM);
   float lumaNW = fxaaLuma(rgbNW);
   float lumaNE = fxaaLuma(rgbNE);
@@ -79,12 +90,12 @@ vec3 applyFXAA(vec2 uv, vec2 invRes) {
   float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
   dir = clamp(dir * rcpDirMin, vec2(-4.0), vec2(4.0)) * invRes;
   vec3 rgbA = 0.5 * (
-    sampleFinalColor(uv + dir * (1.0 / 3.0 - 0.5)) +
-    sampleFinalColor(uv + dir * (2.0 / 3.0 - 0.5))
+    sampleLinear(uv + dir * (1.0 / 3.0 - 0.5)) +
+    sampleLinear(uv + dir * (2.0 / 3.0 - 0.5))
   );
   vec3 rgbB = rgbA * 0.5 + 0.25 * (
-    sampleFinalColor(uv + dir * -0.5) +
-    sampleFinalColor(uv + dir * 0.5)
+    sampleLinear(uv + dir * -0.5) +
+    sampleLinear(uv + dir * 0.5)
   );
   float lumaB = fxaaLuma(rgbB);
   if ((lumaB < lumaMin) || (lumaB > lumaMax)) {
@@ -102,35 +113,12 @@ vec3 heatmap(float t) {
   return c;
 }
 
-// 256x128 RGBA16F atlas: 8x4 tiles of 32x32 probes over [0, uGridSize].
-// Manual texelFetch trilinear so filtered lookups never bleed across tiles.
-ivec2 worldCachePixel(ivec3 c) {
-  int cx = clamp(c.x, 0, 31);
-  int cy = clamp(c.y, 0, 31);
-  int cz = clamp(c.z, 0, 31);
-  int tileX = cz & 7;
-  int tileY = cz >> 3;
-  return ivec2(tileX * 32 + cx, tileY * 32 + cy);
-}
-
+// Hardware-filtered 32^3 RGBA16F world cache (TEXTURE_3D, LINEAR). Probe
+// centres sit at (i + 0.5) / 32, so worldPos / uGridSize maps directly onto
+// the [0, 1] texture volume; one texture() fetch replaces the 8-tap trilinear.
 vec4 sampleWorldCacheAt(vec3 worldPos) {
-  vec3 q = clamp(worldPos / uGridSize * 32.0 - 0.5, vec3(0.0), vec3(31.0));
-  ivec3 base = ivec3(floor(q));
-  vec3 f = clamp(q - vec3(base), vec3(0.0), vec3(1.0));
-  ivec3 b0 = base;
-  vec4 acc = vec4(0.0);
-  for (int dz = 0; dz < 2; dz++) {
-    for (int dy = 0; dy < 2; dy++) {
-      for (int dx = 0; dx < 2; dx++) {
-        float wx = dx == 0 ? 1.0 - f.x : f.x;
-        float wy = dy == 0 ? 1.0 - f.y : f.y;
-        float wz = dz == 0 ? 1.0 - f.z : f.z;
-        acc += texelFetch(uWorldCache, worldCachePixel(b0 + ivec3(dx, dy, dz)), 0)
-          * (wx * wy * wz);
-      }
-    }
-  }
-  return acc;
+  vec3 uvw = clamp(worldPos / uGridSize, vec3(0.0), vec3(1.0));
+  return texture(uWorldCache, uvw);
 }
 
 vec3 reconstructRayDir(vec2 uv) {
@@ -155,8 +143,6 @@ void main() {
   vec4 alb = texture(uAlbedo, vUv);
   vec4 nd = texture(uNormalDepth, vUv);
 
-  float pxUv = fwidth(vUv.x);
-
   bool direct = alb.a > 0.5; // sky or emissive: no albedo modulation
   vec3 denLinear = direct ? den.rgb : den.rgb * alb.rgb;
   vec3 rawLinear = direct ? raw.rgb : raw.rgb * alb.rgb;
@@ -165,8 +151,9 @@ void main() {
 
   if (uDebugMode == 0) {
     // Full Pseudo-PT: denoised + re-modulated + FXAA (zero extra FBO).
+    // denLinear is the already-fetched center, so FXAA never re-reads vUv.
     vec2 safeRes = max(uResolution, vec2(1.0));
-    outCol = applyFXAA(vUv, 1.0 / safeRes);
+    outCol = toDisplay(applyFXAA(vUv, 1.0 / safeRes, denLinear));
   } else if (uDebugMode == 1) {
     // Raw 1-SPP.
     outCol = toDisplay(rawLinear);
@@ -189,9 +176,11 @@ void main() {
     outCol = heatmap(raw.a);
   } else if (uDebugMode == 6) {
     // Split screen: left raw 1-SPP, right denoised + FXAA, thin white divider.
+    // fwidth only lives here so modes 0-5, 7, 8 skip derivative setup.
+    float pxUv = fwidth(vUv.x);
     vec3 rawDisp = toDisplay(rawLinear);
     vec2 safeRes = max(uResolution, vec2(1.0));
-    vec3 denDisp = applyFXAA(vUv, 1.0 / safeRes);
+    vec3 denDisp = toDisplay(applyFXAA(vUv, 1.0 / safeRes, denLinear));
     outCol = vUv.x < uSplitX ? rawDisp : denDisp;
     float halfLine = max(pxUv * 1.5, 1e-5);
     if (abs(vUv.x - uSplitX) < halfLine) {

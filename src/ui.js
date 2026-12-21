@@ -237,8 +237,46 @@ function firstFiniteNumber(...values) {
   return null;
 }
 
-export function initUI(engine, world, camera, canvas) {
+export function initUI(engine, world, camera, canvas, hooks = {}) {
   const keys = new Set();
+
+  // Hybrid-mode guard: main.js owns the Corridor FPS / Courtyard Sandbox
+  // toggle and reports the live mode through hooks.isFpsMode(). Sandbox
+  // edit controls (break/place, material hotbar, R re-bake) must stay inert
+  // in FPS mode, where LMB fires, 1-5 switch weapons, and R reloads.
+  // `fpsModeState` is the fallback when no hook is supplied (or before main
+  // syncs it via setFpsMode), defaulting to FPS to match main.js boot.
+  let fpsModeState = true;
+
+  function isFpsMode() {
+    try {
+      if (hooks && typeof hooks.isFpsMode === 'function') return !!hooks.isFpsMode();
+    } catch (_) { /* fall back to internal state */ }
+    return fpsModeState;
+  }
+
+  // Hint line + voxel hotbar chrome for the active mode. FPS hides the
+  // material hotbar and sandbox edit hints; sandbox hides the FPS hints.
+  function syncModeChrome() {
+    const fps = isFpsMode();
+    const setHidden = (id, hidden) => {
+      const node = el(id);
+      if (node) node.hidden = hidden;
+    };
+    setHidden('hint-fly', fps);
+    setHidden('hint-fps', !fps);
+    setHidden('hint-edit', fps);
+    setHidden('hint-place', fps);
+    setHidden('hint-material', fps);
+    setHidden('hint-rebake', fps);
+    setHidden('hint-rebake-fps', !fps);
+    setHidden('hotbar', fps);
+  }
+
+  function setFpsMode(next) {
+    fpsModeState = !!next;
+    syncModeChrome();
+  }
   let selectedMaterial = 1;
   let disposed = false;
 
@@ -284,6 +322,38 @@ export function initUI(engine, world, camera, canvas) {
     }
   }
 
+  // Sun angle edits invalidate the engine's radiance cache inside
+  // setConfig(), which wipes the cache textures. Coalesce drag input to at
+  // most one update per ~150 ms so the sun tracks the handle smoothly
+  // without stalling the cache on every input event; a trailing flush
+  // applies the final value once the drag settles.
+  const SUN_UPDATE_DEBOUNCE_MS = 150;
+  let sunUpdateTimer = 0;
+  let pendingSunConfig = null;
+
+  function applyPendingSunConfig() {
+    const partial = pendingSunConfig;
+    pendingSunConfig = null;
+    if (!partial || disposed) return;
+    setConfigSafe(partial);
+    resetAccumulationSafe();
+  }
+
+  function onSunSettle() {
+    sunUpdateTimer = 0;
+    if (disposed || !pendingSunConfig) return;
+    applyPendingSunConfig();
+    // Keep the window open in case the drag is still in progress.
+    sunUpdateTimer = setTimeout(onSunSettle, SUN_UPDATE_DEBOUNCE_MS);
+  }
+
+  function queueSunConfig(partial) {
+    pendingSunConfig = pendingSunConfig ? { ...pendingSunConfig, ...partial } : { ...partial };
+    if (sunUpdateTimer) return; // Inside the debounce window: coalesce.
+    applyPendingSunConfig();
+    sunUpdateTimer = setTimeout(onSunSettle, SUN_UPDATE_DEBOUNCE_MS);
+  }
+
   function syncWorldSafe() {
     try {
       if (engine && typeof engine.syncWorldIfDirty === 'function') {
@@ -300,8 +370,10 @@ export function initUI(engine, world, camera, canvas) {
       if (!world || typeof world.raycast !== 'function') return null;
       if (!camera || typeof camera.getForward !== 'function') return null;
       const origin = camera.position;
-      const dir = camera.getForward();
-      if (!origin || !dir) return null;
+      // Copy out of the camera's scratch vector: world.raycast may hold it.
+      const fwd = camera.getForward();
+      if (!origin || !fwd) return null;
+      const dir = [fwd[0], fwd[1], fwd[2]];
       return normalizeHit(world.raycast(origin, dir, EDIT_DISTANCE));
     } catch (err) {
       console.warn('[pseudo-pt] raycast failed:', err);
@@ -310,6 +382,7 @@ export function initUI(engine, world, camera, canvas) {
   }
 
   function breakTargetVoxel() {
+    if (isFpsMode()) return false; // LMB fires in FPS mode; never edits.
     const hit = castFromCamera();
     if (!hit) return false;
     try {
@@ -324,6 +397,7 @@ export function initUI(engine, world, camera, canvas) {
   }
 
   function placeSelectedVoxel() {
+    if (isFpsMode()) return false; // RMB is unused for edits in FPS mode.
     const hit = castFromCamera();
     if (!hit) return false;
     const size = gridSize();
@@ -347,6 +421,7 @@ export function initUI(engine, world, camera, canvas) {
   }
 
   function resetScene() {
+    if (isFpsMode()) return; // Sandbox-only: would wipe the corridor scene.
     try {
       if (world && typeof world.generateDefaultScene === 'function') {
         world.generateDefaultScene();
@@ -359,6 +434,7 @@ export function initUI(engine, world, camera, canvas) {
   }
 
   function rebakeCache() {
+    if (isFpsMode()) return; // FPS re-bake is B, wired in main.js.
     if (engine && typeof engine.invalidateCache === 'function') engine.invalidateCache();
   }
 
@@ -399,7 +475,10 @@ export function initUI(engine, world, camera, canvas) {
       label.className = 'name';
       label.textContent = material.name;
       button.append(key, swatch, label);
-      button.addEventListener('click', () => setSelectedMaterial(material.id));
+      button.addEventListener('click', () => {
+        if (isFpsMode()) return; // Hotbar is hidden in FPS; clicks stay inert.
+        setSelectedMaterial(material.id);
+      });
       hotbarEl.appendChild(button);
       slotButtons.push(button);
     }
@@ -504,13 +583,11 @@ export function initUI(engine, world, camera, canvas) {
   // Sun angles: pass both radian and degree aliases so the engine can
   // consume whichever convention it implements.
   bindRange('ctrl-sun-elevation', 'val-sun-elevation', (v) => `${Math.trunc(v)}°`, (v) => {
-    setConfigSafe({ sunElevation: toRad(v), sunElevationRad: toRad(v), sunElevationDeg: v });
-    resetAccumulationSafe();
+    queueSunConfig({ sunElevation: toRad(v), sunElevationRad: toRad(v), sunElevationDeg: v });
   });
 
   bindRange('ctrl-sun-azimuth', 'val-sun-azimuth', (v) => `${Math.trunc(v)}°`, (v) => {
-    setConfigSafe({ sunAzimuth: toRad(v), sunAzimuthRad: toRad(v), sunAzimuthDeg: v });
-    resetAccumulationSafe();
+    queueSunConfig({ sunAzimuth: toRad(v), sunAzimuthRad: toRad(v), sunAzimuthDeg: v });
   });
 
   bindRange('ctrl-exposure', 'val-exposure', (v) => v.toFixed(2), (v) => {
@@ -591,7 +668,7 @@ export function initUI(engine, world, camera, canvas) {
       pendingEditTimer = 0;
       const run = pendingEdit;
       pendingEdit = null;
-      if (run) run();
+      if (run && !isFpsMode()) run();
     }, 190);
   }
 
@@ -641,8 +718,10 @@ export function initUI(engine, world, camera, canvas) {
     accumulatedDrag = 0;
     dragging = true;
     if (isPointerLocked()) {
-      if (event.button === 0) breakTargetVoxel();
-      else if (event.button === 2) placeSelectedVoxel();
+      if (!isFpsMode()) {
+        if (event.button === 0) breakTargetVoxel();
+        else if (event.button === 2) placeSelectedVoxel();
+      }
       dragging = false;
       return;
     }
@@ -675,7 +754,7 @@ export function initUI(engine, world, camera, canvas) {
   function onPointerUp(event) {
     const wasDrag = accumulatedDrag > DRAG_THRESHOLD_PX
       || Math.hypot(event.clientX - downX, event.clientY - downY) > DRAG_THRESHOLD_PX;
-    if (!isPointerLocked() && !wasDrag && event.target === canvas) {
+    if (!isPointerLocked() && !isFpsMode() && !wasDrag && event.target === canvas) {
       if (event.button === 0) scheduleEdit(breakTargetVoxel);
       else if (event.button === 2) scheduleEdit(placeSelectedVoxel);
     }
@@ -761,29 +840,33 @@ export function initUI(engine, world, camera, canvas) {
       return;
     }
     if (code === 'KeyF') {
-      breakTargetVoxel();
+      if (!isFpsMode()) breakTargetVoxel();
       return;
     }
     if (code === 'KeyG') {
-      renderPlaceFallback();
+      if (!isFpsMode()) renderPlaceFallback();
       return;
     }
+    // C/H toggle panel/HUD in both modes. In FPS mode main.js owns the
+    // keydown and calls the exposed togglePanel/toggleHud handles, so ui
+    // stays out of the way here to avoid a double toggle.
     if (code === 'KeyC') {
-      togglePanel();
+      if (!isFpsMode()) togglePanel();
       return;
     }
     if (code === 'KeyH') {
-      toggleHud();
+      if (!isFpsMode()) toggleHud();
       return;
     }
     const digitMatch = /^Digit([1-8])$/.exec(code || '');
     if (digitMatch) {
-      setSelectedMaterial(Number(digitMatch[1]));
+      // Digits 1-5 switch weapons in FPS (handled by FpsGame via `keys`).
+      if (!isFpsMode()) setSelectedMaterial(Number(digitMatch[1]));
       return;
     }
     const numpadMatch = /^Numpad([1-8])$/.exec(code || '');
     if (numpadMatch) {
-      setSelectedMaterial(Number(numpadMatch[1]));
+      if (!isFpsMode()) setSelectedMaterial(Number(numpadMatch[1]));
     }
   }
 
@@ -813,34 +896,15 @@ export function initUI(engine, world, camera, canvas) {
   }
 
   /* ------------------------------------------------ telemetry @ ~6 Hz */
+  // Cache every DOM node the telemetry tick touches once at init so the
+  // updater never queries the document.
   const fpsEl = el('tel-fps');
   const msEl = el('tel-ms');
   const resEl = el('tel-res');
   const accumEl = el('tel-accum');
   const cacheEl = el('tel-cache');
-
-  // Local FPS counter, independent of engine-provided stats so the pill
-  // is useful even when the engine exposes no counters.
-  let rafId = 0;
-  let framesThisWindow = 0;
-  let windowStart = performance.now();
-  let measuredFps = 0;
-  let measuredMs = 16.7;
-
-  function countFrames() {
-    if (disposed) return;
-    framesThisWindow += 1;
-    const now = performance.now();
-    const elapsed = now - windowStart;
-    if (elapsed >= 500) {
-      measuredFps = (framesThisWindow * 1000) / elapsed;
-      measuredMs = elapsed / Math.max(1, framesThisWindow);
-      framesThisWindow = 0;
-      windowStart = now;
-    }
-    rafId = requestAnimationFrame(countFrames);
-  }
-  rafId = requestAnimationFrame(countFrames);
+  const scaleInput = el('ctrl-render-scale');
+  const worldCacheInput = el('ctrl-world-cache');
 
   function readEngineStats() {
     let stats = null;
@@ -876,9 +940,8 @@ export function initUI(engine, world, camera, canvas) {
       stats && (stats.accumulationFrames ?? stats.accumulatedFrames ?? stats.accumFrames ?? stats.frameCount ?? stats.totalFrames),
       engine && (engine.accumulationFrames ?? engine.accumulatedFrames ?? engine.accumFrames ?? engine.frameCount ?? engine.totalFrames ?? engine.accumulatedSamples ?? engine.sampleCount),
     );
-    const fps = engineFps !== null ? engineFps : measuredFps;
-    const ms = engineMs !== null ? engineMs : measuredMs;
-    const scaleInput = el('ctrl-render-scale');
+    const fps = engineFps !== null ? engineFps : 0;
+    const ms = engineMs !== null ? engineMs : 0;
     const scale = scaleInput ? Number(scaleInput.value) : 0.75;
     const cssW = window.innerWidth || (canvas && canvas.clientWidth) || 0;
     const cssH = window.innerHeight || (canvas && canvas.clientHeight) || 0;
@@ -890,7 +953,7 @@ export function initUI(engine, world, camera, canvas) {
     if (resEl) resEl.textContent = resW > 0 && resH > 0 ? `${resW}×${resH}` : '--';
     if (accumEl) accumEl.textContent = accum !== null && accum >= 0 ? String(Math.round(accum)) : '--';
     if (cacheEl) {
-      const enabled = el('ctrl-world-cache')?.checked;
+      const enabled = worldCacheInput ? worldCacheInput.checked : false;
       const progress = stats && Number.isFinite(stats.cacheProgress)
         ? Math.round(clamp(stats.cacheProgress, 0, 1) * 100) : null;
       const state = !enabled ? 'off' : stats?.cacheFrozen ? 'frozen' : stats?.cacheBaking ? 'baking' : 'unknown';
@@ -910,7 +973,9 @@ export function initUI(engine, world, camera, canvas) {
     cancelPendingEdit();
     if (resizeRaf) cancelAnimationFrame(resizeRaf);
     if (telemetryTimer) clearInterval(telemetryTimer);
-    if (rafId) cancelAnimationFrame(rafId);
+    if (sunUpdateTimer) clearTimeout(sunUpdateTimer);
+    sunUpdateTimer = 0;
+    pendingSunConfig = null;
     if (canvas) {
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
@@ -931,6 +996,7 @@ export function initUI(engine, world, camera, canvas) {
   }
 
   syncLockChrome();
+  syncModeChrome();
 
   return {
     keys,
@@ -942,7 +1008,11 @@ export function initUI(engine, world, camera, canvas) {
     placeVoxel: placeSelectedVoxel,
     togglePointerLock,
     togglePanel,
+    setPanelCollapsed,
     toggleHud,
+    setFpsMode,
+    isFpsMode,
+    getFpsMode: isFpsMode,
     updateTelemetry,
     dispose,
   };

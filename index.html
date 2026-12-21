@@ -12,6 +12,25 @@
 <body>
   <canvas id="gl-canvas" tabindex="0" aria-label="Real-time voxel pseudo path tracing viewport"></canvas>
 
+  <!-- Loading overlay: visible on first paint, faded out after warmup -->
+  <div id="loading-screen" role="status" aria-label="Loading Pseudo Path Tracing 3D">
+    <div class="loading-card glass">
+      <div class="loading-head">
+        <div class="loading-eyebrow"><span class="loading-dot" aria-hidden="true"></span><span>Old GPU Turbo</span></div>
+        <span class="loading-spinner" aria-hidden="true"></span>
+      </div>
+      <h1 class="loading-title">Pseudo Path Tracing 3D</h1>
+      <p class="loading-sub">Preparing the voxel path tracer</p>
+      <div id="loading-bar" role="progressbar" aria-label="Initialization progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="loading-bar-fill"></div>
+      </div>
+      <div class="loading-meta">
+        <span id="loading-status" aria-live="polite">Initializing WebGL2 context</span>
+        <span id="loading-pct">0%</span>
+      </div>
+    </div>
+  </div>
+
   <div id="hud">
     <!-- Top-left telemetry pill -->
     <div id="telemetry-pill" class="glass" aria-label="Renderer telemetry">
@@ -39,6 +58,12 @@
       </div>
 
       <div id="panel-body">
+        <div class="section-label">Mode</div>
+        <div class="mode-row" role="group" aria-label="Game mode">
+          <button id="mode-btn-fps" class="mode-btn active" type="button" aria-pressed="true">Corridor FPS</button>
+          <button id="mode-btn-sandbox" class="mode-btn" type="button" aria-pressed="false">Courtyard Sandbox</button>
+        </div>
+
         <div class="section-label">Quality &middot; Old GPU Turbo</div>
 
         <div class="control">
@@ -148,19 +173,67 @@
     </aside>
 
     <!-- Center crosshair -->
-    <div id="crosshair" aria-hidden="true"><span></span></div>
+    <div id="crosshair" aria-hidden="true"><span></span><i class="hm hm-nw"></i><i class="hm hm-ne"></i><i class="hm hm-sw"></i><i class="hm hm-se"></i></div>
+
+    <!-- Corridor FPS HUD (hidden in Courtyard mode) -->
+    <div id="fps-hud" hidden>
+      <div id="fps-top-strip" class="glass" aria-label="Match status">
+        <span class="fps-stat"><span class="fps-label">WAVE</span><span class="fps-value" id="hud-wave">1</span></span>
+        <span class="fps-sep" aria-hidden="true"></span>
+        <span class="fps-stat"><span class="fps-label">SCORE</span><span class="fps-value" id="hud-score">0</span></span>
+        <span class="fps-sep" aria-hidden="true"></span>
+        <span class="fps-stat"><span class="fps-label">TARGETS</span><span class="fps-value" id="hud-targets">0</span></span>
+      </div>
+
+      <div id="hud-health" class="glass" aria-label="Player health">
+        <div class="hud-hp-row"><span class="fps-label">HP</span><span class="fps-value" id="hud-hp-num">100</span></div>
+        <div class="hud-hp-bar"><div id="hud-hp-fill"></div></div>
+      </div>
+
+      <div id="hud-weapon" class="glass" aria-label="Active weapon">
+        <div id="hud-weapon-name">AK-47</div>
+        <div class="hud-ammo-row"><span id="hud-ammo">30</span><span class="hud-ammo-sep"> / </span><span id="hud-reserve">120</span></div>
+        <div class="hud-reload-bar"><div id="hud-reload-fill"></div></div>
+        <div id="hud-weapon-pills" aria-label="Weapons">
+          <button type="button" class="wpill active" data-weapon="ak47">1 AK-47</button>
+          <button type="button" class="wpill" data-weapon="m4a1">2 M4A1</button>
+          <button type="button" class="wpill" data-weapon="mp5">3 MP5</button>
+          <button type="button" class="wpill" data-weapon="deagle">4 DEAGLE</button>
+          <button type="button" class="wpill" data-weapon="knife">5 KNIFE</button>
+        </div>
+      </div>
+
+      <button id="hud-click-to-play" type="button">Click to play &middot; WASD + mouse</button>
+
+      <div id="damage-vignette" aria-hidden="true"></div>
+
+      <div id="game-over-overlay" hidden>
+        <div class="go-card glass" role="dialog" aria-label="Game over">
+          <h2 id="go-title">K.I.A.</h2>
+          <p class="go-sub">The corridor wins this time.</p>
+          <div class="go-stats">
+            <span>WAVE <strong id="go-wave">1</strong></span>
+            <span>KILLS <strong id="go-kills">0</strong></span>
+            <span>SCORE <strong id="go-score">0</strong></span>
+          </div>
+          <button id="go-btn-again" type="button">Play Again</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Bottom-center hotbar + controls hint -->
     <div id="bottom-hud">
       <div id="hotbar" role="toolbar" aria-label="Voxel material hotbar"></div>
       <div id="controls-hint">
         <span><kbd>WASD</kbd> move</span>
-        <span><kbd>Space</kbd>/<kbd>Shift</kbd> fly</span>
+        <span id="hint-fly"><kbd>Space</kbd>/<kbd>Shift</kbd> fly</span>
+        <span id="hint-fps" hidden><kbd>Shift</kbd> sprint <kbd>Space</kbd> jump <kbd>Ctrl</kbd> crouch <kbd>LMB</kbd> fire <kbd>R</kbd> reload <kbd>1-5</kbd> weapons <kbd>M</kbd> mute</span>
         <span><kbd>Drag</kbd> / <kbd>2&times;click</kbd> / <kbd>L</kbd> look</span>
-        <span><kbd>LMB</kbd>/<kbd>F</kbd> break</span>
-        <span><kbd>RMB</kbd>/<kbd>G</kbd> place</span>
-        <span><kbd>1–8</kbd> material</span>
-        <span><kbd>R</kbd> re-bake cache</span>
+        <span id="hint-edit"><kbd>LMB</kbd>/<kbd>F</kbd> break</span>
+        <span id="hint-place"><kbd>RMB</kbd>/<kbd>G</kbd> place</span>
+        <span id="hint-material"><kbd>1–8</kbd> material</span>
+        <span id="hint-rebake"><kbd>R</kbd> re-bake cache</span>
+        <span id="hint-rebake-fps" hidden><kbd>B</kbd> re-bake cache</span>
         <span><kbd>C</kbd> panel</span>
         <span><kbd>H</kbd> hide HUD</span>
       </div>

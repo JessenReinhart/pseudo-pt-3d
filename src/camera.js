@@ -138,22 +138,39 @@ export class Camera {
     this._proj = new Float32Array(16);
     this._target = [0, 0, 0];
 
+    // Reusable scratch vectors so per-frame queries never allocate.
+    this._fwd = [0, 0, 1];
+    this._right = [1, 0, 0];
+
     this.updateMatrices();
     this.snapshotPrev();
   }
 
-  getForward() {
+  /**
+   * Unit forward vector. Writes into `out` when supplied; otherwise returns
+   * the shared `_fwd` scratch. Callers that only read immediately (camera
+   * math, raycast dir) avoid allocation; callers that keep the vector must
+   * pass their own `out`.
+   */
+  getForward(out) {
     const cp = Math.cos(this.pitch);
-    return [
-      cp * Math.cos(this.yaw),
-      Math.sin(this.pitch),
-      cp * Math.sin(this.yaw),
-    ];
+    const v = out || this._fwd;
+    v[0] = cp * Math.cos(this.yaw);
+    v[1] = Math.sin(this.pitch);
+    v[2] = cp * Math.sin(this.yaw);
+    return v;
   }
 
-  getRight() {
-    // cross(forward, worldUp), normalized; always horizontal.
-    return [-Math.sin(this.yaw), 0, Math.cos(this.yaw)];
+  /**
+   * Horizontal right vector: cross(forward, worldUp), normalized. Writes
+   * into `out` when supplied; otherwise returns the shared `_right` scratch.
+   */
+  getRight(out) {
+    const v = out || this._right;
+    v[0] = -Math.sin(this.yaw);
+    v[1] = 0;
+    v[2] = Math.cos(this.yaw);
+    return v;
   }
 
   setAspect(aspect) {
@@ -187,9 +204,9 @@ export class Camera {
 
     const fwd = this.getForward();
     const right = this.getRight();
-    let dx = fwd[0] * forwardInput + right[0] * strafeInput;
-    let dy = fwd[1] * forwardInput + verticalInput;
-    let dz = fwd[2] * forwardInput + right[2] * strafeInput;
+    const dx = fwd[0] * forwardInput + right[0] * strafeInput;
+    const dy = fwd[1] * forwardInput + verticalInput;
+    const dz = fwd[2] * forwardInput + right[2] * strafeInput;
 
     const len = Math.hypot(dx, dy, dz);
     if (len === 0) return;

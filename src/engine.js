@@ -1,6 +1,8 @@
 // WebGL2 Pseudo Path Tracing engine: 4-pass pipeline
 // pathtrace -> temporal reprojection -> a-trous denoise -> composite.
 
+import { ViewmodelRenderer } from './viewmodel.js';
+
 const SHADER_URLS = {
   vert: './shaders/fullscreen.vert',
   pathtrace: './shaders/pathtrace.frag',
@@ -25,10 +27,20 @@ const DEFAULT_CONFIG = Object.freeze({
   useWorldCache: true,
   worldCacheStrength: 1.0,
   maxCacheSamples: 48,
+  adaptiveScale: false,
 });
 
 const CACHE_WIDTH = 256;
 const CACHE_HEIGHT = 128;
+const CACHE_SIZE_3D = 32; // hardware-filtered 32x32x32 world cache
+const OCC_SIZE = 16; // 16x16x16 coarse occupancy grid (4x4x4 macro cells)
+const MACRO_CELL = 4;
+// A dirty AABB below this fraction of the voxel volume uploads via
+// texSubImage3D instead of re-uploading the whole 256 KB volume.
+const PARTIAL_DIRTY_THRESHOLD = 0.5;
+// Soft cache re-bake after a small edit: rewind the internal sample counter
+// by this many steps instead of zeroing the cache (no 48-frame black stall).
+const SOFT_REBAKE_STEP = 6;
 
 const IDENTITY = new Float32Array([
   1, 0, 0, 0,
@@ -38,6 +50,14 @@ const IDENTITY = new Float32Array([
 ]);
 
 const DYNAMIC_LIGHT_COLOR = [8.0, 5.2, 3.0];
+const ZERO3 = [0, 0, 0];
+const ADAPTIVE_MIN_SCALE = 0.35;
+const ADAPTIVE_MAX_SCALE = 1.0;
+const ADAPTIVE_DWELL_MS = 500;
+const ADAPTIVE_STEP = 0.05;
+// Target 60fps with hysteresis so the scaler does not oscillate.
+const ADAPTIVE_SLOW_MS = 20.0;
+const ADAPTIVE_FAST_MS = 12.0;
 const TEMPORAL_ALPHA_ON_MOVE = 0.12;
 const ATROUS_PHIS = { color: 0.45, normal: 32.0, depth: 1.0 };
 
@@ -56,6 +76,17 @@ async function fetchText(url) {
     throw new Error(`Failed to fetch shader ${url} (${res ? res.status : 'no response'})`);
   }
   return res.text();
+}
+
+function loadImage(url) {
+  return new Promise((resolve) => {
+    if (typeof Image === 'undefined') { resolve(null); return; }
+    const img = new Image();
+    try { img.decoding = 'async'; } catch (_) { /* optional hint */ }
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
 }
 
 function compileShader(gl, type, src, name) {
@@ -84,6 +115,51 @@ function linkProgram(gl, vs, fs, name) {
   return prog;
 }
 
+// Yield one animation frame so the browser can paint the loading UI between
+// heavy startup stages instead of freezing the main thread.
+function yieldFrame() {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => resolve());
+    else setTimeout(resolve, 0);
+  });
+}
+
+// Kick off a shader compile without blocking on COMPILE_STATUS, so drivers
+// with KHR_parallel_shader_compile can compile on background threads.
+function startShader(gl, type, src) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, src);
+  gl.compileShader(shader);
+  return shader;
+}
+
+function assertShader(gl, shader, name) {
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(shader) || 'unknown compile error';
+    gl.deleteShader(shader);
+    console.error(`[pseudo-pt] shader compile failed (${name}):\n${log}`);
+    throw new Error(`Shader compile failed (${name}): ${log}`);
+  }
+  return shader;
+}
+
+function startProgram(gl, vs, fs) {
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  return prog;
+}
+
+function assertProgram(gl, prog, name) {
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(prog) || 'unknown link error';
+    console.error(`[pseudo-pt] program link failed (${name}):\n${log}`);
+    throw new Error(`Program link failed (${name}): ${log}`);
+  }
+  return prog;
+}
+
 export class PseudoPathTracerEngine {
   constructor(canvas, world, camera) {
     this.canvas = canvas;
@@ -97,9 +173,12 @@ export class PseudoPathTracerEngine {
     this.programs = null;
     this.vao = null;
     this.voxelTex = null;
+    this.occupancyTex = null;
     this.gridSize = 64;
+    this.occSize = OCC_SIZE;
     this.targets = null;
     this.cacheTextures = null;
+    this.cacheTex3D = null;
     this.cacheFBO = null;
     this.cacheIndex = 0;
     this.cacheSamples = 0;
@@ -118,6 +197,43 @@ export class PseudoPathTracerEngine {
     this.fps = 0;
     this.frameMs = 0;
     this._lastTime = 0;
+    this._stats = {
+      fps: 0,
+      frameMs: 0,
+      renderWidth: 0,
+      renderHeight: 0,
+      frameIndex: 0,
+      accumulationFrames: 0,
+      cacheSamples: 0,
+      cacheProgress: 0,
+      cacheFrozen: false,
+      cacheBaking: false,
+      scale: this.config.scale,
+      adaptiveScale: this.config.adaptiveScale,
+    };
+    this._historyFormat = null;
+    this._hdrFormat = null;
+    this._adaptiveLastChange = 0;
+    this._adaptiveUserScale = null;
+
+    // Material textures (faces 1/4/5/8). 1x1 neutral fallbacks exist
+    // immediately; the real PNG/JPGs stream in asynchronously.
+    this.textures = { wall: null, floor: null, ceiling: null };
+    this._useTextures = false;
+    this._texturesLoaded = 0;
+    this._texturePromise = null;
+
+    // Dynamic muzzle-flash point light (overrides orbiting light while lit).
+    this._muzzleFlash = {
+      active: false,
+      intensity: 0,
+      position: [0, 0, 0],
+      color: [1.0, 0.78, 0.45],
+    };
+
+    // First-person weapon overlay (wired to viewmodel.js).
+    this.viewmodel = null;
+    this.viewmodelState = null;
   }
 
   // Accept canonical keys and UI aliases, clamping each to its valid range.
@@ -141,6 +257,8 @@ export class PseudoPathTracerEngine {
         cfg.scale = s;
         scaleChanged = true;
       }
+      // An explicit scale while adaptive is on becomes the new ceiling.
+      if (cfg.adaptiveScale) this._adaptiveUserScale = s;
     }
 
     v = num(pick('bounces', 'giBounces'));
@@ -195,6 +313,30 @@ export class PseudoPathTracerEngine {
     v = pick('useWorldCache', 'worldCache', 'semiBakedCache');
     if (v !== undefined) cfg.useWorldCache = !!v;
 
+    v = pick('adaptiveScale', 'useAdaptiveScale', 'adaptiveRenderScale');
+    if (v !== undefined) {
+      cfg.adaptiveScale = !!v;
+      if (cfg.adaptiveScale) {
+        // Remember the user's requested scale as the ceiling. While
+        // adaptive is on, cfg.scale is driven by the scaler, so an
+        // explicit scale in the same call still wins as the new ceiling.
+        const requested = num(pick('scale', 'renderScale'));
+        this._adaptiveUserScale = requested !== undefined
+          ? clamp(requested, ADAPTIVE_MIN_SCALE, ADAPTIVE_MAX_SCALE)
+          : cfg.scale;
+        this._adaptiveLastChange = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      } else {
+        // Restore the user ceiling unless this call also set scale.
+        const requested = num(pick('scale', 'renderScale'));
+        if (requested === undefined && this._adaptiveUserScale != null
+          && cfg.scale !== this._adaptiveUserScale) {
+          cfg.scale = this._adaptiveUserScale;
+          scaleChanged = true;
+        }
+        this._adaptiveUserScale = null;
+      }
+    }
+
     v = num(pick('worldCacheStrength', 'cacheStrength'));
     if (v !== undefined) cfg.worldCacheStrength = clamp(v, 0, 4);
 
@@ -231,9 +373,17 @@ export class PseudoPathTracerEngine {
     return this;
   }
 
-  async init() {
+  async init(onProgress) {
     if (this.ready) return this;
     if (!this.canvas) throw new Error('PseudoPathTracerEngine: canvas is required');
+
+    const report = (pct, label) => {
+      if (typeof onProgress !== 'function') return;
+      try { onProgress(pct, label); } catch (_) { /* ignore UI errors */ }
+    };
+
+    report(10, 'Initializing WebGL2 context and extensions');
+    await yieldFrame();
 
     const gl = this.canvas.getContext('webgl2', {
       antialias: false,
@@ -252,6 +402,15 @@ export class PseudoPathTracerEngine {
         'Float render targets unavailable: need EXT_color_buffer_float.',
       );
     }
+    // Optional: lets us compile/link all programs concurrently on worker
+    // threads and poll completion across frames instead of stalling.
+    const extParallel = gl.getExtension('KHR_parallel_shader_compile');
+    const completionStatus = extParallel && extParallel.COMPLETION_STATUS_KHR
+      ? extParallel.COMPLETION_STATUS_KHR
+      : 0;
+
+    report(25, 'Fetching GLSL shaders');
+    await yieldFrame();
 
     const [vertSrc, ptSrc, cacheSrc, tempSrc, atrousSrc, compSrc] = await Promise.all([
       fetchText(SHADER_URLS.vert),
@@ -262,7 +421,6 @@ export class PseudoPathTracerEngine {
       fetchText(SHADER_URLS.composite),
     ]);
 
-    const vert = compileShader(gl, gl.VERTEX_SHADER, vertSrc, 'fullscreen.vert');
     const fragDefs = [
       ['pathtrace', ptSrc],
       ['cacheUpdate', cacheSrc],
@@ -270,19 +428,80 @@ export class PseudoPathTracerEngine {
       ['atrous', atrousSrc],
       ['composite', compSrc],
     ];
-    const frags = [];
-    try {
-      for (const [name, src] of fragDefs) {
-        frags.push([name, compileShader(gl, gl.FRAGMENT_SHADER, src, `${name}.frag`)]);
+    const total = fragDefs.length;
+
+    if (extParallel && completionStatus) {
+      // Parallel path: kick off compileShader + linkProgram for every program
+      // BEFORE querying COMPILE_STATUS/LINK_STATUS so ANGLE/D3D11 compiles them
+      // on background threads. Poll COMPLETION_STATUS_KHR across RAF ticks.
+      report(35, 'Compiling shader programs (parallel)');
+      await yieldFrame();
+
+      const vert = startShader(gl, gl.VERTEX_SHADER, vertSrc);
+      const entries = fragDefs.map(([name, src]) => {
+        const frag = startShader(gl, gl.FRAGMENT_SHADER, src);
+        const prog = startProgram(gl, vert, frag);
+        return { name, frag, prog };
+      });
+
+      let allDone = false;
+      let lastDone = -1;
+      while (!allDone) {
+        await yieldFrame();
+        let done = 0;
+        allDone = true;
+        for (const e of entries) {
+          const fragReady = !!gl.getShaderParameter(e.frag, completionStatus);
+          const progReady = !!gl.getProgramParameter(e.prog, completionStatus);
+          if (fragReady && progReady) done += 1;
+          else allDone = false;
+        }
+        if (done !== lastDone) {
+          lastDone = done;
+          const pct = Math.round(35 + (80 - 35) * (done / total));
+          report(pct, `Compiling shader programs (${done}/${total})`);
+        }
       }
+
+      try {
+        assertShader(gl, vert, 'fullscreen.vert');
+        for (const e of entries) {
+          assertShader(gl, e.frag, `${e.name}.frag`);
+          assertProgram(gl, e.prog, e.name);
+        }
+        this.programs = {};
+        for (const e of entries) this.programs[e.name] = e.prog;
+      } finally {
+        gl.deleteShader(vert);
+        for (const e of entries) gl.deleteShader(e.frag);
+      }
+    } else {
+      // Fallback path: compile/link one program per yielded frame so the
+      // loading UI keeps animating instead of freezing in one long stall.
       this.programs = {};
-      for (const [name, frag] of frags) {
-        this.programs[name] = linkProgram(gl, vert, frag, name);
+      let vert = null;
+      try {
+        vert = compileShader(gl, gl.VERTEX_SHADER, vertSrc, 'fullscreen.vert');
+        for (let i = 0; i < total; i++) {
+          const [name, src] = fragDefs[i];
+          const pct = Math.round(35 + (80 - 35) * (i / total));
+          report(pct, `Compiling shader program ${i + 1}/${total} (${name})`);
+          await yieldFrame();
+          const frag = compileShader(gl, gl.FRAGMENT_SHADER, src, `${name}.frag`);
+          try {
+            this.programs[name] = linkProgram(gl, vert, frag, name);
+          } finally {
+            gl.deleteShader(frag);
+          }
+        }
+        report(80, 'Shader programs compiled');
+      } finally {
+        if (vert) gl.deleteShader(vert);
       }
-    } finally {
-      gl.deleteShader(vert);
-      for (const [, frag] of frags) gl.deleteShader(frag);
     }
+
+    await yieldFrame();
+    report(85, 'Uploading voxel grid and allocating render targets');
 
     this._uniforms = new Map();
     this.vao = gl.createVertexArray();
@@ -294,9 +513,19 @@ export class PseudoPathTracerEngine {
     gl.disable(gl.SCISSOR_TEST);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
+    this._createFallbackTextures();
+    this._startTextureLoad();
+
     this._createVoxelTexture();
     this._createCacheTargets();
+    this._createCache3DTexture();
     this.ready = true;
+
+    this._initViewmodel();
+    await yieldFrame();
+    report(88, 'Loading weapon viewmodel');
+    await this._preloadPrimaryWeapon();
+    await yieldFrame();
 
     const cw = this.cssWidth
       || (this.canvas && this.canvas.clientWidth)
@@ -309,6 +538,167 @@ export class PseudoPathTracerEngine {
       || (this.canvas && this.canvas.height)
       || 720;
     this.resize(cw, ch);
+
+    // Warm up the pipeline so the canvas is already lit when the loading
+    // overlay fades out (avoids a black flash on the first visible frame).
+    await yieldFrame();
+    report(95, 'Warming up first frame');
+    try { this.render(0); } catch (err) {
+      console.warn('[pseudo-pt] warmup frame failed:', err);
+    }
+    await yieldFrame();
+    try { this.render(0.016); } catch (err) {
+      console.warn('[pseudo-pt] warmup frame failed:', err);
+    }
+    await yieldFrame();
+    report(100, 'Ready');
+    return this;
+  }
+
+  /* ------------------------------------------------------- material textures */
+
+  _makeSolidTexture(rgba) {
+    const gl = this.gl;
+    const prevActive = gl.getParameter(gl.ACTIVE_TEXTURE);
+    gl.activeTexture(gl.TEXTURE0 + 7);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texImage2D(
+      gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0,
+      gl.RGBA, gl.UNSIGNED_BYTE,
+      new Uint8Array(rgba),
+    );
+    gl.activeTexture(prevActive);
+    return tex;
+  }
+
+  // Neutral 1x1 placeholders so the sampler bindings are always valid.
+  _createFallbackTextures() {
+    if (!this.gl) return;
+    const neutral = [190, 190, 190, 255];
+    this.textures.wall = this._makeSolidTexture(neutral);
+    this.textures.floor = this._makeSolidTexture(neutral);
+    this.textures.ceiling = this._makeSolidTexture(neutral);
+  }
+
+  _uploadTexture2D(img) {
+    const gl = this.gl;
+    const prevActive = gl.getParameter(gl.ACTIVE_TEXTURE);
+    gl.activeTexture(gl.TEXTURE0 + 7);
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.activeTexture(prevActive);
+    return tex;
+  }
+
+  // Non-blocking: kicks off the three texture loads and flips
+  // uUseTextures on once they are all uploaded.
+  _startTextureLoad() {
+    if (!this.gl || this._texturePromise) return this._texturePromise;
+    const jobs = [
+      ['wall', './asset/textures/wall_concrete.png'],
+      ['floor', './asset/textures/floor_grate.png'],
+      ['ceiling', './asset/textures/ceiling_steel.jpg'],
+    ];
+    this._texturePromise = Promise.all(jobs.map(async ([key, url]) => {
+      const img = await loadImage(url);
+      if (!img) return false;
+      try {
+        const tex = this._uploadTexture2D(img);
+        const old = this.textures[key];
+        this.textures[key] = tex;
+        if (old) this.gl.deleteTexture(old);
+        this._texturesLoaded += 1;
+        return true;
+      } catch (err) {
+        console.warn(`[pseudo-pt] texture upload failed for ${url}:`, err);
+        return false;
+      }
+    })).then((results) => {
+      const ok = results.filter(Boolean).length;
+      if (ok === jobs.length) {
+        this._useTextures = true;
+        this.resetAccumulation();
+      } else {
+        console.warn(`[pseudo-pt] only ${ok}/${jobs.length} material textures loaded; retaining neutral fallbacks`);
+      }
+      this._texturePromise = null;
+      return ok;
+    }).catch((err) => {
+      console.warn('[pseudo-pt] texture load failed:', err);
+      this._texturePromise = null;
+      return 0;
+    });
+    return this._texturePromise;
+  }
+
+  /* ------------------------------------------------------------- viewmodel */
+
+  _initViewmodel() {
+    if (this.viewmodel || !this.gl) return;
+    try {
+      this.viewmodel = new ViewmodelRenderer(this.gl);
+      this.viewmodelState = null;
+    } catch (err) {
+      console.warn('[pseudo-pt] viewmodel init failed:', err);
+      this.viewmodel = null;
+    }
+  }
+
+  // Await the primary weapon, then stream the remaining four in the
+  // background without blocking startup.
+  async _preloadPrimaryWeapon() {
+    const vm = this.viewmodel;
+    if (!vm) return;
+    try {
+      await vm.loadWeapon('ak47', './asset/models/v_ak47.mdl');
+    } catch (err) {
+      console.warn('[pseudo-pt] primary weapon load failed:', err);
+    }
+    const rest = [
+      ['m4a1', './asset/models/v_m4a1.mdl'],
+      ['mp5', './asset/models/v_mp5.mdl'],
+      ['deagle', './asset/models/v_deagle.mdl'],
+      ['knife', './asset/models/v_knife.mdl'],
+    ];
+    let chain = Promise.resolve();
+    for (const [id, url] of rest) {
+      chain = chain.then(() => vm.loadWeapon(id, url)).catch((err) => {
+        console.warn(`[pseudo-pt] background weapon load failed (${id}):`, err);
+      });
+    }
+  }
+
+  // Drives the path-traced dynamic point light from gunfire. Pass active
+  // = false to fall back to the orbiting/config dynamic light.
+  setMuzzleFlash(active, position, intensity, color) {
+    const mf = this._muzzleFlash;
+    mf.active = !!active;
+    const k = Number(intensity);
+    mf.intensity = Number.isFinite(k) ? Math.max(0, k) : (mf.active ? 1 : 0);
+    if (Array.isArray(position) && position.length >= 3) {
+      for (let i = 0; i < 3; i++) {
+        const v = Number(position[i]);
+        mf.position[i] = Number.isFinite(v) ? v : 0;
+      }
+    }
+    if (Array.isArray(color) && color.length >= 3) {
+      for (let i = 0; i < 3; i++) {
+        const v = Number(color[i]);
+        mf.color[i] = Number.isFinite(v) ? Math.max(0, v) : 0;
+      }
+    }
     return this;
   }
 
@@ -337,8 +727,34 @@ export class PseudoPathTracerEngine {
       gl.RED_INTEGER, gl.UNSIGNED_BYTE,
       data,
     );
-    if (world && data) world.dirty = false;
     this.voxelTex = tex;
+
+    // Coarse 16x16x16 occupancy (R8UI, NEAREST): 1 per non-empty 4x4x4 macro
+    // cell. Rebuilt from world.occupancy; kept in sync by partial uploads.
+    this.occSize = Math.max(1, Math.ceil(size / MACRO_CELL));
+    const occTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_3D, occTex);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    const occData = world && world.occupancy ? world.occupancy : null;
+    gl.texImage3D(
+      gl.TEXTURE_3D, 0, gl.R8UI,
+      this.occSize, this.occSize, this.occSize, 0,
+      gl.RED_INTEGER, gl.UNSIGNED_BYTE,
+      occData,
+    );
+    this.occupancyTex = occTex;
+
+    // Legacy dirty contract: the initial full upload above consumed the data.
+    // Deliberately NOT cleared here when occupancy was missing, so a world
+    // without an occupancy array still forces a sync on the first frame.
+    if (world && data && world.occupancy) {
+      if (typeof world.clearDirty === 'function') world.clearDirty();
+      else world.dirty = false;
+    }
   }
 
   // 256x128 RGBA16F ping-pong atlas for the Semi-Baked World Cache.
@@ -370,8 +786,55 @@ export class PseudoPathTracerEngine {
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.clear(gl.COLOR_BUFFER_BIT);
     }
+    if (this.cacheTex3D && this.cacheFBO[0]) {
+      this._syncCacheAtlasTo3D(this.cacheFBO[0]);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     if (prevClear) gl.clearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+  }
+
+  // Copy all 32 tiles (8x4 grid of 32x32) from the 256x128 RGBA16F cache
+  // atlas FBO into the 32x32x32 RGBA16F TEXTURE_3D so hardware-filtered
+  // texture(uWorldCache, uvw) reads always match the baked atlas.
+  _syncCacheAtlasTo3D(fbo) {
+    const gl = this.gl;
+    if (!gl || !fbo || !this.cacheTex3D) return;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D, this.cacheTex3D);
+    for (let z = 0; z < CACHE_SIZE_3D; z++) {
+      const tileX = (z & 7) * CACHE_SIZE_3D;
+      const tileY = (z >> 3) * CACHE_SIZE_3D;
+      gl.copyTexSubImage3D(
+        gl.TEXTURE_3D, 0, 0, 0, z,
+        tileX, tileY, CACHE_SIZE_3D, CACHE_SIZE_3D,
+      );
+    }
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+  }
+
+  // Companion 32x32x32 RGBA16F TEXTURE_3D for hardware-filtered cache reads.
+  // Written by cache_update.frag via framebufferTextureLayer on layer z per
+  // frame (checkerboard split of the 32 z-slices: frame%2). pathtrace.frag,
+  // cache_update.frag (prev feedback) and composite.frag modes 7/8 sample it
+  // with one hardware texture() fetch instead of a manual 8-tap trilinear.
+  _createCache3DTexture() {
+    const gl = this.gl;
+    if (!gl || this.cacheTex3D) return;
+    const tex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_3D, tex);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.texImage3D(
+      gl.TEXTURE_3D, 0, gl.RGBA16F,
+      CACHE_SIZE_3D, CACHE_SIZE_3D, CACHE_SIZE_3D, 0,
+      gl.RGBA, gl.HALF_FLOAT, null,
+    );
+    this.cacheTex3D = tex;
   }
 
   // Clear both ping-pong cache targets to (0,0,0,0) and restart the bake.
@@ -386,24 +849,115 @@ export class PseudoPathTracerEngine {
   syncWorldIfDirty() {
     const gl = this.gl;
     const world = this.world;
-    if (!gl || !world || !this.voxelTex) return;
+    if (!gl || !world) return;
     if (!world.dirty) return;
+    if (!this.voxelTex) return;
 
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_3D, this.voxelTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    if (world.data) {
-      gl.texSubImage3D(
-        gl.TEXTURE_3D, 0, 0, 0, 0,
-        this.gridSize, this.gridSize, this.gridSize,
-        gl.RED_INTEGER, gl.UNSIGNED_BYTE,
-        world.data,
-      );
+    const size = this.gridSize;
+    const occ = this.occSize || OCC_SIZE;
+    const isPartial = world.dirtyFull === false
+      && Number.isFinite(world.dirtyMinX);
+
+    let uploadedPartial = false;
+    if (isPartial && this.occupancyTex && world.data && world.occupancy) {
+      const minX = clamp(Math.round(world.dirtyMinX), 0, size);
+      const minY = clamp(Math.round(world.dirtyMinY), 0, size);
+      const minZ = clamp(Math.round(world.dirtyMinZ), 0, size);
+      const maxX = clamp(Math.round(world.dirtyMaxX), minX, size);
+      const maxY = clamp(Math.round(world.dirtyMaxY), minY, size);
+      const maxZ = clamp(Math.round(world.dirtyMaxZ), minZ, size);
+      const w = maxX - minX;
+      const h = maxY - minY;
+      const d = maxZ - minZ;
+      const volume = size * size * size;
+      if (w > 0 && h > 0 && d > 0 && (w * h * d) <= volume * PARTIAL_DIRTY_THRESHOLD) {
+        // Pack the dirty fine sub-box (rows are contiguous in x, strided in
+        // y/z): texSubImage3D with UNPACK_ALIGNMENT=1 reads tightly packed
+        // rows, so gather into a scratch buffer.
+        const packed = new Uint8Array(w * h * d);
+        let p = 0;
+        for (let z = minZ; z < maxZ; z++) {
+          for (let y = minY; y < maxY; y++) {
+            const row = minX + y * size + z * size * size;
+            packed.set(world.data.subarray(row, row + w), p);
+            p += w;
+          }
+        }
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_3D, this.voxelTex);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texSubImage3D(
+          gl.TEXTURE_3D, 0, minX, minY, minZ, w, h, d,
+          gl.RED_INTEGER, gl.UNSIGNED_BYTE, packed,
+        );
+
+        // Occupancy sub-box: macro cells overlapped by the dirty fine box.
+        const omx0 = Math.floor(minX / MACRO_CELL);
+        const omy0 = Math.floor(minY / MACRO_CELL);
+        const omz0 = Math.floor(minZ / MACRO_CELL);
+        const omx1 = Math.min(occ, Math.ceil(maxX / MACRO_CELL));
+        const omy1 = Math.min(occ, Math.ceil(maxY / MACRO_CELL));
+        const omz1 = Math.min(occ, Math.ceil(maxZ / MACRO_CELL));
+        const ow = omx1 - omx0;
+        const oh = omy1 - omy0;
+        const od = omz1 - omz0;
+        if (ow > 0 && oh > 0 && od > 0) {
+          const opacked = new Uint8Array(ow * oh * od);
+          let op = 0;
+          for (let z = omz0; z < omz1; z++) {
+            for (let y = omy0; y < omy1; y++) {
+              const row = omx0 + y * occ + z * occ * occ;
+              opacked.set(world.occupancy.subarray(row, row + ow), op);
+              op += ow;
+            }
+          }
+          gl.bindTexture(gl.TEXTURE_3D, this.occupancyTex);
+          gl.texSubImage3D(
+            gl.TEXTURE_3D, 0, omx0, omy0, omz0, ow, oh, od,
+            gl.RED_INTEGER, gl.UNSIGNED_BYTE, opacked,
+          );
+        }
+        uploadedPartial = true;
+      }
     }
-    world.dirty = false;
+
+    if (!uploadedPartial) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_3D, this.voxelTex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      if (world.data) {
+        gl.texSubImage3D(
+          gl.TEXTURE_3D, 0, 0, 0, 0,
+          size, size, size,
+          gl.RED_INTEGER, gl.UNSIGNED_BYTE,
+          world.data,
+        );
+      }
+      if (this.occupancyTex && world.occupancy) {
+        gl.bindTexture(gl.TEXTURE_3D, this.occupancyTex);
+        gl.texSubImage3D(
+          gl.TEXTURE_3D, 0, 0, 0, 0,
+          occ, occ, occ,
+          gl.RED_INTEGER, gl.UNSIGNED_BYTE,
+          world.occupancy,
+        );
+      }
+    }
+
+    if (typeof world.clearDirty === 'function') world.clearDirty();
+    else world.dirty = false;
+
     this.resetAccumulation();
-    // Geometry changed: static GI cache is stale, re-bake from scratch.
-    this.invalidateCache();
+    if (uploadedPartial) {
+      // Small edit: gently rewind the cache sample counter without clearing
+      // the cache texture to black. The shader-side per-texel prev.a stays
+      // high, so stale GI blends out over the next samples instead of a
+      // 48-frame black/flicker stall from a hard invalidateCache().
+      this.cacheSamples = Math.max(0, this.cacheSamples - SOFT_REBAKE_STEP);
+    } else {
+      // Full volume change: static GI cache is stale, re-bake from scratch.
+      this.invalidateCache();
+    }
   }
 
   resize(cssWidth, cssHeight) {
@@ -445,6 +999,76 @@ export class PseudoPathTracerEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, type, null);
     return tex;
+  }
+
+  // Probe a candidate colour format by building a 1x1 FBO and checking
+  // completeness. Drivers that do not support the format (or cannot render
+  // to it) fail here and we fall back to RGBA16F.
+  _probeRenderFormat(internalFormat, format, type, linear = false) {
+    const gl = this.gl;
+    if (!gl) return false;
+    const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D);
+    let tex = null;
+    let fbo = null;
+    let ok = false;
+    try {
+      tex = this._makeTex(1, 1, internalFormat, format, type, linear);
+      fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+    } catch (_) {
+      ok = false;
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+      gl.bindTexture(gl.TEXTURE_2D, prevTex);
+      if (fbo) gl.deleteFramebuffer(fbo);
+      if (tex) gl.deleteTexture(tex);
+    }
+    // Clear any GL error the probe may have raised so the frame stays clean.
+    while (gl.getError() !== gl.NO_ERROR) { /* drain */ }
+    return ok;
+  }
+
+  // Resolve (once, cached) the compressed colour formats used by the HDR
+  // targets. history: R16F (1 channel) when renderable; accum/atrous:
+  // R11F_G11F_B10F (packed 32-bit) when supported. Both fall back to RGBA16F.
+  _resolveTargetFormats() {
+    const gl = this.gl;
+    if (this._historyFormat && this._hdrFormat) {
+      return { history: this._historyFormat, hdr: this._hdrFormat };
+    }
+    const rgba = {
+      internalFormat: gl.RGBA16F,
+      format: gl.RGBA,
+      type: gl.HALF_FLOAT,
+      channels: 4,
+      name: 'RGBA16F',
+    };
+    let history = rgba;
+    if (this._probeRenderFormat(gl.R16F, gl.RED, gl.HALF_FLOAT, true)) {
+      history = {
+        internalFormat: gl.R16F,
+        format: gl.RED,
+        type: gl.HALF_FLOAT,
+        channels: 1,
+        name: 'R16F',
+      };
+    }
+    let hdr = rgba;
+    if (this._probeRenderFormat(gl.R11F_G11F_B10F, gl.RGB, gl.HALF_FLOAT, true)) {
+      hdr = {
+        internalFormat: gl.R11F_G11F_B10F,
+        format: gl.RGB,
+        type: gl.HALF_FLOAT,
+        channels: 3,
+        name: 'R11F_G11F_B10F',
+      };
+    }
+    this._historyFormat = history;
+    this._hdrFormat = hdr;
+    return { history, hdr };
   }
 
   _isTargetComplete() {
@@ -496,46 +1120,88 @@ export class PseudoPathTracerEngine {
     this.renderWidth = width;
     this.renderHeight = height;
 
-    const f16 = () => this._makeTex(width, height, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT);
-    const rawRadiance = f16();
-    const albedo = this._makeTex(width, height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE);
-    const normalDepth = [f16(), f16()];
-    // RGBA16F is linearly filterable in WebGL2: LINEAR smooths temporal
-    // reprojection between pixels when moving. normalDepth/history/
-    // rawRadiance/albedo stay NEAREST so geometric edges never interpolate
-    // across depth discontinuities.
-    const accum = [
-      this._makeTex(width, height, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, true),
-      this._makeTex(width, height, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, true),
-    ];
-    const history = [f16(), f16()];
-    const atrous = [f16(), f16()];
+    const rgba = {
+      internalFormat: gl.RGBA16F,
+      format: gl.RGBA,
+      type: gl.HALF_FLOAT,
+      channels: 4,
+      name: 'RGBA16F',
+    };
+    // Track everything build() allocates so a mid-build incompleteness can
+    // dispose partial resources instead of leaking them.
+    let created = null;
+    const disposeCreated = () => {
+      if (!created) return;
+      for (const fbo of [...created.pathFBO, ...created.temporalFBO, ...created.atrousFBO]) {
+        gl.deleteFramebuffer(fbo);
+      }
+      const texs = [
+        created.rawRadiance, created.albedo,
+        ...created.normalDepth, ...created.accum, ...created.history, ...created.atrous,
+      ];
+      for (const tex of texs) gl.deleteTexture(tex);
+      created = null;
+    };
+    const build = (hdrFmt, histFmt) => {
+      const f16 = () => this._makeTex(width, height, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT);
+      // rawRadiance stays RGBA16F: .a carries the DDA step count for the
+      // Debug Mode 5 heatmap, so it must keep all four channels.
+      const rawRadiance = f16();
+      const albedo = this._makeTex(width, height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE);
+      const normalDepth = [f16(), f16()];
+      // LINEAR on accum/atrous smooths temporal reprojection and denoise
+      // taps when moving. R11F_G11F_B10F is linearly filterable in WebGL2.
+      // history is R16F (1 channel, LINEAR): only .r (sample count) is read.
+      const accum = [
+        this._makeTex(width, height, hdrFmt.internalFormat, hdrFmt.format, hdrFmt.type, true),
+        this._makeTex(width, height, hdrFmt.internalFormat, hdrFmt.format, hdrFmt.type, true),
+      ];
+      const history = [
+        this._makeTex(width, height, histFmt.internalFormat, histFmt.format, histFmt.type, true),
+        this._makeTex(width, height, histFmt.internalFormat, histFmt.format, histFmt.type, true),
+      ];
+      const atrous = [
+        this._makeTex(width, height, hdrFmt.internalFormat, hdrFmt.format, hdrFmt.type, true),
+        this._makeTex(width, height, hdrFmt.internalFormat, hdrFmt.format, hdrFmt.type, true),
+      ];
 
-    const pathFBO = [
-      this._makeFbo([rawRadiance, normalDepth[0], albedo]),
-      this._makeFbo([rawRadiance, normalDepth[1], albedo]),
-    ];
-    const temporalFBO = [
-      this._makeFbo([accum[0], history[0]]),
-      this._makeFbo([accum[1], history[1]]),
-    ];
-    const atrousFBO = [
-      this._makeFbo([atrous[0]]),
-      this._makeFbo([atrous[1]]),
-    ];
+      created = {
+        rawRadiance, albedo, normalDepth, accum, history, atrous,
+        pathFBO: [], temporalFBO: [], atrousFBO: [],
+      };
+      // Push one FBO at a time so a throw mid-list still leaves every
+      // already-created FBO in `created` for disposeCreated().
+      created.pathFBO.push(this._makeFbo([rawRadiance, normalDepth[0], albedo]));
+      created.pathFBO.push(this._makeFbo([rawRadiance, normalDepth[1], albedo]));
+      created.temporalFBO.push(this._makeFbo([accum[0], history[0]]));
+      created.temporalFBO.push(this._makeFbo([accum[1], history[1]]));
+      created.atrousFBO.push(this._makeFbo([atrous[0]]));
+      created.atrousFBO.push(this._makeFbo([atrous[1]]));
+      const out = { ...created, formats: { hdr: hdrFmt.name, history: histFmt.name } };
+      created = null;
+      return out;
+    };
+
+    const resolved = this._resolveTargetFormats();
+    let targets;
+    try {
+      targets = build(resolved.hdr, resolved.history);
+    } catch (err) {
+      // A multi-attachment FBO can be incomplete on some drivers even when
+      // the single-attachment probe passed. Fall back to RGBA16F once.
+      disposeCreated();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (resolved.hdr !== rgba || resolved.history !== rgba) {
+        this._hdrFormat = rgba;
+        this._historyFormat = rgba;
+        targets = build(rgba, rgba);
+      } else {
+        throw err;
+      }
+    }
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    this.targets = {
-      rawRadiance,
-      albedo,
-      normalDepth,
-      accum,
-      history,
-      atrous,
-      pathFBO,
-      temporalFBO,
-      atrousFBO,
-    };
+    this.targets = targets;
     this.resetAccumulation();
   }
 
@@ -589,6 +1255,45 @@ export class PseudoPathTracerEngine {
     return false;
   }
 
+  // Adaptive resolution scaler: nudges cfg.scale within [0.35, 1.0] (never
+  // above the user's requested ceiling) using the frameMs EMA, with a 500ms
+  // dwell between changes and hysteresis between the slow/fast thresholds so
+  // the scale does not oscillate around a single target.
+  _updateAdaptiveScale(now) {
+    const cfg = this.config;
+    if (!cfg.adaptiveScale) return;
+    if (!(this.frameMs > 0)) return;
+    if (now - this._adaptiveLastChange < ADAPTIVE_DWELL_MS) return;
+
+    const ceiling = this._adaptiveUserScale != null
+      ? clamp(this._adaptiveUserScale, ADAPTIVE_MIN_SCALE, ADAPTIVE_MAX_SCALE)
+      : ADAPTIVE_MAX_SCALE;
+    let next = cfg.scale;
+    if (this.frameMs > ADAPTIVE_SLOW_MS) {
+      next = clamp(cfg.scale - ADAPTIVE_STEP, ADAPTIVE_MIN_SCALE, ceiling);
+    } else if (this.frameMs < ADAPTIVE_FAST_MS) {
+      next = clamp(cfg.scale + ADAPTIVE_STEP, ADAPTIVE_MIN_SCALE, ceiling);
+    }
+    if (Math.abs(next - cfg.scale) < 1e-4) return;
+
+    cfg.scale = next;
+    this._adaptiveLastChange = now;
+    const gl = this.gl;
+    if (gl && this.targets && this.canvas) {
+      const bw = Math.max(1, this.canvas.width || 1);
+      const bh = Math.max(1, this.canvas.height || 1);
+      const rw = Math.max(1, Math.round(bw * next));
+      const rh = Math.max(1, Math.round(bh * next));
+      if (rw !== this.renderWidth || rh !== this.renderHeight) {
+        this._resizeTargets(rw, rh);
+      } else {
+        this.resetAccumulation();
+      }
+    } else {
+      this.resetAccumulation();
+    }
+  }
+
   render(timeSec = 0) {
     const gl = this.gl;
     if (!gl || !this.ready) return this.getStats();
@@ -602,6 +1307,7 @@ export class PseudoPathTracerEngine {
       }
     }
     this._lastTime = now;
+    this._updateAdaptiveScale(now);
 
     this.syncWorldIfDirty();
     if (!this.targets) {
@@ -648,7 +1354,21 @@ export class PseudoPathTracerEngine {
     const dlx = 32 + Math.cos(time * 0.7) * 14;
     const dly = 15 + Math.sin(time * 1.3) * 3;
     const dlz = 32 + Math.sin(time * 0.7) * 14;
-    const dlc = cfg.dynamicLight ? DYNAMIC_LIGHT_COLOR : [0, 0, 0];
+    const dlc = cfg.dynamicLight ? DYNAMIC_LIGHT_COLOR : ZERO3;
+    // Muzzle flash overrides the orbiting light while a shot is live so
+    // gunfire visibly illuminates corridor walls in real time.
+    let lightX = dlx;
+    let lightY = dly;
+    let lightZ = dlz;
+    let lightC = dlc;
+    const mf = this._muzzleFlash;
+    if (mf.active && mf.intensity > 0.001) {
+      const k = mf.intensity * 11.0;
+      lightX = mf.position[0];
+      lightY = mf.position[1];
+      lightZ = mf.position[2];
+      lightC = [mf.color[0] * k, mf.color[1] * k, mf.color[2] * k];
+    }
 
     // Pass 1: path trace (MRT: radiance, normal/depth, albedo).
     {
@@ -670,12 +1390,17 @@ export class PseudoPathTracerEngine {
         this._bindTex2D(1, this.cacheTextures[srcIndex]);
         gl.uniform1i(this._loc(cacheProg, 'uPrevCache'), 1);
 
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_3D, this.occupancyTex);
+        gl.uniform1i(this._loc(cacheProg, 'uOccupancyGrid'), 2);
+
         gl.uniform3f(this._loc(cacheProg, 'uGridSize'), this.gridSize, this.gridSize, this.gridSize);
         gl.uniform3f(this._loc(cacheProg, 'uSunDir'), sx, sy, sz);
         gl.uniform1f(this._loc(cacheProg, 'uSunIntensity'), cfg.sunIntensity);
         gl.uniform1i(this._loc(cacheProg, 'uFrameIndex'), this.frameIndex);
         gl.uniform1f(this._loc(cacheProg, 'uMaxCacheSamples'), cfg.maxCacheSamples);
         this._drawFullscreen();
+        this._syncCacheAtlasTo3D(this.cacheFBO[dstIndex]);
 
         this.cacheIndex = dstIndex;
         this.cacheSamples += 1;
@@ -688,23 +1413,42 @@ export class PseudoPathTracerEngine {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_3D, this.voxelTex);
       gl.uniform1i(this._loc(prog, 'uVoxelGrid'), 0);
-      if (this.cacheTextures) {
-        this._bindTex2D(1, this.cacheTextures[this.cacheIndex]);
-      }
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_3D, this.cacheTex3D);
       gl.uniform1i(this._loc(prog, 'uWorldCache'), 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_3D, this.occupancyTex);
+      gl.uniform1i(this._loc(prog, 'uOccupancyGrid'), 2);
+      // Material textures on units 3/4/5 (front faces unused; the back face
+      // would otherwise sample unit 0, the 3D voxel sampler).
+      const t3 = gl.TEXTURE3;
+      const t4 = gl.TEXTURE4;
+      const t5 = gl.TEXTURE5;
+      gl.activeTexture(t3);
+      gl.bindTexture(gl.TEXTURE_2D, this.textures.wall);
+      gl.uniform1i(this._loc(prog, 'uTexWall'), 3);
+      gl.activeTexture(t4);
+      gl.bindTexture(gl.TEXTURE_2D, this.textures.floor);
+      gl.uniform1i(this._loc(prog, 'uTexFloor'), 4);
+      gl.activeTexture(t5);
+      gl.bindTexture(gl.TEXTURE_2D, this.textures.ceiling);
+      gl.uniform1i(this._loc(prog, 'uTexCeiling'), 5);
+      gl.uniform1i(this._loc(prog, 'uUseTextures'), this._useTextures ? 1 : 0);
       gl.uniform3f(this._loc(prog, 'uGridSize'), this.gridSize, this.gridSize, this.gridSize);
       gl.uniform2f(this._loc(prog, 'uResolution'), rw, rh);
       gl.uniform3f(this._loc(prog, 'uCamPos'), camPos[0], camPos[1], camPos[2]);
       gl.uniformMatrix4fv(this._loc(prog, 'uInvViewProj'), false, invViewProj);
       gl.uniform3f(this._loc(prog, 'uSunDir'), sx, sy, sz);
       gl.uniform1f(this._loc(prog, 'uSunIntensity'), cfg.sunIntensity);
-      gl.uniform3f(this._loc(prog, 'uDynamicLightPos'), dlx, dly, dlz);
-      gl.uniform3f(this._loc(prog, 'uDynamicLightColor'), dlc[0], dlc[1], dlc[2]);
+      gl.uniform3f(this._loc(prog, 'uDynamicLightPos'), lightX, lightY, lightZ);
+      gl.uniform3f(this._loc(prog, 'uDynamicLightColor'), lightC[0], lightC[1], lightC[2]);
       gl.uniform1i(this._loc(prog, 'uFrameIndex'), this.frameIndex);
       gl.uniform1i(this._loc(prog, 'uBounces'), cfg.bounces);
       gl.uniform1i(this._loc(prog, 'uUseWorldCache'), cfg.useWorldCache ? 1 : 0);
       gl.uniform1f(this._loc(prog, 'uWorldCacheStrength'), cfg.worldCacheStrength);
       gl.uniform1f(this._loc(prog, 'uMaxCacheSamples'), cfg.maxCacheSamples);
+      gl.uniform1f(this._loc(prog, 'uCellSize'), this.gridSize / 64.0);
+      gl.uniform1f(this._loc(prog, 'uSceneEps'), 0.0005 * Math.max(4.0, this.gridSize));
       this._drawFullscreen();
     }
 
@@ -774,8 +1518,9 @@ export class PseudoPathTracerEngine {
       this._bindTex2D(1, t.rawRadiance);
       this._bindTex2D(2, t.albedo);
       this._bindTex2D(3, t.normalDepth[ndIndex]);
-      if (this.cacheTextures) {
-        this._bindTex2D(4, this.cacheTextures[this.cacheIndex]);
+      if (this.cacheTex3D) {
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_3D, this.cacheTex3D);
       }
       gl.uniform1i(this._loc(prog, 'uDenoisedRadiance'), 0);
       gl.uniform1i(this._loc(prog, 'uRawRadiance'), 1);
@@ -791,6 +1536,27 @@ export class PseudoPathTracerEngine {
       gl.uniformMatrix4fv(this._loc(prog, 'uInvViewProj'), false, invViewProj);
       gl.uniform1f(this._loc(prog, 'uMaxCacheSamples'), cfg.maxCacheSamples);
       this._drawFullscreen();
+    }
+
+    // First-person weapon overlay, drawn on top of the composited frame.
+    if (this.viewmodel && this.viewmodelState && this.viewmodelState.weaponId) {
+      const vs = this.viewmodelState;
+      try {
+        this.viewmodel.render(vs.weaponId, {
+          time,
+          moveSpeed: vs.moveSpeed || 0,
+          walkBob: vs.walkBob || 0,
+          mouseDX: vs.mouseDX || 0,
+          mouseDY: vs.mouseDY || 0,
+          ambientColor: vs.ambientColor || [0.55, 0.5, 0.44],
+          flashIntensity: vs.flashIntensity || 0,
+          flashColor: vs.flashColor || [1.0, 0.55, 0.2],
+          exposure: cfg.exposure || 1,
+        });
+      } catch (err) {
+        console.warn('[pseudo-pt] viewmodel render failed:', err);
+        this.viewmodelState = null;
+      }
     }
 
     // Advance ping-pong state, snapshot camera history, clear moved flag.
@@ -810,17 +1576,22 @@ export class PseudoPathTracerEngine {
     const maxCacheSamples = Math.max(1, this.config.maxCacheSamples || 1);
     const cacheProgress = clamp(this.cacheSamples / maxCacheSamples, 0, 1);
     const cacheFrozen = this.cacheSamples >= maxCacheSamples;
-    return {
-      fps: this.fps,
-      frameMs: this.frameMs,
-      renderWidth: this.renderWidth,
-      renderHeight: this.renderHeight,
-      frameIndex: this.frameIndex,
-      accumulationFrames: this.accumulationFrames,
-      cacheSamples: this.cacheSamples,
-      cacheProgress,
-      cacheFrozen,
-      cacheBaking: this.config.useWorldCache && !cacheFrozen,
-    };
+    // Reuse one stats object so the per-frame UI poll allocates nothing.
+    const s = this._stats;
+    s.fps = this.fps;
+    s.frameMs = this.frameMs;
+    s.renderWidth = this.renderWidth;
+    s.renderHeight = this.renderHeight;
+    s.frameIndex = this.frameIndex;
+    s.accumulationFrames = this.accumulationFrames;
+    s.cacheSamples = this.cacheSamples;
+    s.cacheProgress = cacheProgress;
+    s.cacheFrozen = cacheFrozen;
+    s.cacheBaking = this.config.useWorldCache && !cacheFrozen;
+    s.scale = this.config.scale;
+    s.adaptiveScale = this.config.adaptiveScale;
+    s.hdrFormat = this._hdrFormat ? this._hdrFormat.name : 'RGBA16F';
+    s.historyFormat = this._historyFormat ? this._historyFormat.name : 'RGBA16F';
+    return s;
   }
 }

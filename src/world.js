@@ -5,6 +5,13 @@
 
 export const GRID_SIZE = 64;
 
+// Coarse occupancy grid over the fine voxel volume: each macro cell covers a
+// 4x4x4 block of fine voxels (16x16x16 macro cells for the default 64^3 grid).
+// 1 means the macro cell contains at least one non-zero voxel; 0 means the
+// whole 4x4x4 block is empty, so the GLSL DDA can leap across it in one step.
+export const MACRO_CELL = 4;
+export const OCCUPANCY_SIZE = GRID_SIZE / MACRO_CELL;
+
 export const MATERIALS = {
   0: { id: 0, name: 'Air', color: '#000000', rgb: [0, 0, 0], emissive: false },
   1: { id: 1, name: 'Stone', color: '#9aa0a6', rgb: [0.6039, 0.6275, 0.6510], emissive: false },
@@ -33,6 +40,80 @@ export class VoxelWorld {
     this.size = size;
     this.data = new Uint8Array(size * size * size);
     this.dirty = true;
+    this.dirtyFull = true;
+    // Coarse 16x16x16 occupancy for hierarchical DDA (4096 bytes).
+    this.occSize = Math.max(1, Math.ceil(size / MACRO_CELL));
+    this.occupancy = new Uint8Array(this.occSize * this.occSize * this.occSize);
+    // Dirty AABB in fine-voxel coordinates (inclusive min, exclusive max).
+    this.dirtyMinX = 0;
+    this.dirtyMinY = 0;
+    this.dirtyMinZ = 0;
+    this.dirtyMaxX = size;
+    this.dirtyMaxY = size;
+    this.dirtyMaxZ = size;
+    this._rebuildOccupancy();
+  }
+
+  // Recompute a single macro cell from the fine data (4x4x4 = 64 checks).
+  _recomputeMacroCell(mx, my, mz) {
+    const os = this.occSize;
+    const s = this.size;
+    const x0 = mx * MACRO_CELL;
+    const y0 = my * MACRO_CELL;
+    const z0 = mz * MACRO_CELL;
+    let any = 0;
+    for (let z = z0; z < Math.min(z0 + MACRO_CELL, s) && !any; z++) {
+      for (let y = y0; y < Math.min(y0 + MACRO_CELL, s) && !any; y++) {
+        for (let x = x0; x < Math.min(x0 + MACRO_CELL, s); x++) {
+          if (this.data[x + y * s + z * s * s] !== 0) { any = 1; break; }
+        }
+      }
+    }
+    this.occupancy[mx + my * os + mz * os * os] = any;
+  }
+
+  _rebuildOccupancy() {
+    const os = this.occSize;
+    for (let mz = 0; mz < os; mz++) {
+      for (let my = 0; my < os; my++) {
+        for (let mx = 0; mx < os; mx++) this._recomputeMacroCell(mx, my, mz);
+      }
+    }
+  }
+
+  // Grow the dirty AABB by one fine voxel (no-op once dirtyFull is set).
+  _growDirty(x, y, z) {
+    if (this.dirtyFull) return;
+    if (x < this.dirtyMinX) this.dirtyMinX = x;
+    if (y < this.dirtyMinY) this.dirtyMinY = y;
+    if (z < this.dirtyMinZ) this.dirtyMinZ = z;
+    if (x + 1 > this.dirtyMaxX) this.dirtyMaxX = x + 1;
+    if (y + 1 > this.dirtyMaxY) this.dirtyMaxY = y + 1;
+    if (z + 1 > this.dirtyMaxZ) this.dirtyMaxZ = z + 1;
+  }
+
+  markDirtyFull() {
+    const s = this.size;
+    this.dirty = true;
+    this.dirtyFull = true;
+    this.dirtyMinX = 0; this.dirtyMinY = 0; this.dirtyMinZ = 0;
+    this.dirtyMaxX = s; this.dirtyMaxY = s; this.dirtyMaxZ = s;
+  }
+
+  // Called by the engine after a successful upload. Collapses the AABB to
+  // empty so the next edit seeds a fresh 1-voxel box (see _growDirty).
+  clearDirty() {
+    this.dirty = false;
+    this.dirtyFull = false;
+    this.dirtyMinX = 0; this.dirtyMinY = 0; this.dirtyMinZ = 0;
+    this.dirtyMaxX = 0; this.dirtyMaxY = 0; this.dirtyMaxZ = 0;
+  }
+
+  clear() {
+    this.data.fill(0);
+    this.occupancy.fill(0);
+    this.markDirtyFull();
+    return this;
   }
 
   index(x, y, z) {
@@ -53,8 +134,17 @@ export class VoxelWorld {
   set(x, y, z, matId) {
     if (!this.inBounds(x, y, z)) return false;
     const i = this.index(x, y, z);
-    this.data[i] = matId & 0xff;
+    const v = matId & 0xff;
+    if (this.data[i] === v) return true;
+    this.data[i] = v;
     this.dirty = true;
+    this._growDirty(x, y, z);
+    // Only the affected macro cell can change occupancy.
+    this._recomputeMacroCell(
+      Math.floor(x / MACRO_CELL),
+      Math.floor(y / MACRO_CELL),
+      Math.floor(z / MACRO_CELL),
+    );
     return true;
   }
 
@@ -159,6 +249,8 @@ export class VoxelWorld {
       }
     };
 
+    // Bulk path: whole volume changes, so no per-voxel AABB growth needed.
+    this.markDirtyFull();
     this.data.fill(0);
 
     // =========================================================================
@@ -429,8 +521,296 @@ export class VoxelWorld {
     set(31, 3, 47, BLUE_TILE);
     set(33, 3, 46, RED_BRICK);
 
-    this.dirty = true;
+    this._rebuildOccupancy();
+    this.markDirtyFull();
     return this;
+  }
+
+  /**
+   * Builds an enclosed industrial tactical FPS corridor.
+   * Spine: floor top at y = 1, ceiling at y = 11..12, outer walls at
+   * x = 21 and x = 43, end walls at z = 2..3 and z = 61..62, so the
+   * interior is x = 22..42 and z = 4..60. A wider central bulkhead
+   * junction (x = 14..50, z = 26..36) has flanking alcoves behind
+   * doorway frames, and two choke sections narrow the interior to
+   * x = 25..39. The shell is sealed except for diagonal skylight
+   * vent slits carved through the junction ceiling.
+   */
+  generateCorridorScene() {
+    this.clear();
+
+    const self = this;
+    const set = (x, y, z, m) => self.set(x, y, z, m);
+
+    const fill = (x0, y0, z0, x1, y1, z1, m) => {
+      const xa = Math.min(x0, x1), xb = Math.max(x0, x1);
+      const ya = Math.min(y0, y1), yb = Math.max(y0, y1);
+      const za = Math.min(z0, z1), zb = Math.max(z0, z1);
+      for (let z = za; z <= zb; z++) {
+        for (let y = ya; y <= yb; y++) {
+          for (let x = xa; x <= xb; x++) set(x, y, z, m);
+        }
+      }
+    };
+
+    const carve = (x0, y0, z0, x1, y1, z1) => fill(x0, y0, z0, x1, y1, z1, AIR);
+
+    // =========================================================================
+    // 1. FLOOR SLABS: stone base y = 0, blue tile walking surface y = 1
+    // =========================================================================
+    fill(21, 0, 2, 43, 1, 62, STONE);
+    fill(21, 1, 2, 43, 1, 62, BLUE_TILE);
+    // Wider junction slab so the flanking alcoves have a solid floor.
+    fill(14, 0, 26, 50, 1, 36, STONE);
+    fill(14, 1, 26, 50, 1, 36, BLUE_TILE);
+
+    // Red brick hazard guide stripes flush with the floor along the walls.
+    fill(22, 1, 4, 22, 1, 60, RED_BRICK);
+    fill(42, 1, 4, 42, 1, 60, RED_BRICK);
+    fill(15, 1, 27, 15, 1, 35, RED_BRICK);
+    fill(49, 1, 27, 49, 1, 35, RED_BRICK);
+    fill(25, 1, 12, 25, 1, 15, RED_BRICK);
+    fill(39, 1, 12, 39, 1, 15, RED_BRICK);
+    fill(25, 1, 44, 25, 1, 47, RED_BRICK);
+    fill(39, 1, 44, 39, 1, 47, RED_BRICK);
+    // Flush gold floor plates at the junction and choke thresholds.
+    fill(28, 1, 25, 36, 1, 26, GOLD_METAL);
+    fill(28, 1, 36, 36, 1, 37, GOLD_METAL);
+    fill(28, 1, 11, 36, 1, 12, GOLD_METAL);
+    fill(28, 1, 47, 36, 1, 48, GOLD_METAL);
+
+    // =========================================================================
+    // 2. CEILING SLABS: y = 11..12 over the spine and the wider junction
+    // =========================================================================
+    fill(21, 11, 2, 43, 12, 62, STONE);
+    fill(14, 11, 26, 50, 12, 36, STONE);
+
+    // =========================================================================
+    // 3. PERIMETER WALLS (sealed shell, alcove doorways carved below)
+    // =========================================================================
+    // End walls two voxels thick, leaving interior z = 4..60.
+    fill(21, 2, 2, 43, 10, 3, STONE);
+    fill(21, 2, 61, 43, 10, 62, STONE);
+    // Main side walls, leaving interior x = 22..42.
+    fill(21, 2, 2, 21, 10, 62, STONE);
+    fill(43, 2, 2, 43, 10, 62, STONE);
+    // Junction outer side walls at x = 14 and x = 50.
+    fill(14, 2, 26, 14, 10, 36, STONE);
+    fill(50, 2, 26, 50, 10, 36, STONE);
+    // Junction connector walls closing the north and south sides of the
+    // flanking alcoves (x = 15..20 and x = 44..49, z = 27..35).
+    fill(14, 2, 26, 21, 10, 26, STONE);
+    fill(43, 2, 26, 50, 10, 26, STONE);
+    fill(14, 2, 36, 21, 10, 36, STONE);
+    fill(43, 2, 36, 50, 10, 36, STONE);
+    // Alcove doorways through the partition walls: y = 2..8, z = 29..33.
+    carve(21, 2, 29, 21, 8, 33, AIR);
+    carve(43, 2, 29, 43, 8, 33, AIR);
+
+    // =========================================================================
+    // 4. CHOKE SECTIONS: interior narrowed to x = 25..39
+    // =========================================================================
+    for (const [cz0, cz1] of [[12, 15], [44, 47]]) {
+      fill(22, 2, cz0, 24, 10, cz1, STONE);
+      fill(40, 2, cz0, 42, 10, cz1, STONE);
+    }
+
+    // =========================================================================
+    // 5. SUPPORT RIBS: vertical concrete ribs every 8 voxels, protruding
+    //    2 voxels inward from both walls (skipped at z = 32, where the
+    //    alcove doorways are; the junction gets alcove corner ribs)
+    // =========================================================================
+    for (const rz of [8, 16, 24, 40, 48, 56]) {
+      fill(22, 2, rz, 23, 10, rz + 1, STONE);
+      fill(41, 2, rz, 42, 10, rz + 1, STONE);
+    }
+    // Alcove corner ribs protruding from the junction outer walls.
+    fill(15, 2, 27, 16, 10, 28, STONE);
+    fill(15, 2, 34, 16, 10, 35, STONE);
+    fill(48, 2, 27, 49, 10, 28, STONE);
+    fill(48, 2, 34, 49, 10, 35, STONE);
+
+    // =========================================================================
+    // 6. GOLD CEILING BULKHEADS AND DUCTING
+    // =========================================================================
+    for (const bz of [8, 16, 24, 40, 48, 56]) {
+      fill(21, 11, bz, 43, 11, bz + 1, GOLD_METAL);
+    }
+    fill(14, 11, 26, 50, 11, 26, GOLD_METAL);
+    fill(14, 11, 36, 50, 11, 36, GOLD_METAL);
+    // Bulkhead beams hanging 1 voxel below the ceiling at the junction mouths.
+    fill(22, 10, 26, 42, 10, 26, GOLD_METAL);
+    fill(22, 10, 36, 42, 10, 36, GOLD_METAL);
+    // Longitudinal ceiling ducts along both walls, pausing through the junction.
+    fill(24, 10, 4, 25, 10, 25, GOLD_METAL);
+    fill(38, 10, 4, 39, 10, 25, GOLD_METAL);
+    fill(24, 10, 37, 25, 10, 60, GOLD_METAL);
+    fill(38, 10, 37, 39, 10, 60, GOLD_METAL);
+
+    // =========================================================================
+    // 7. HAZARD BANDS, PLASTER TRIM, AND DOORWAY FRAMES
+    // =========================================================================
+    // Red brick hazard band flush with the wall faces at y = 8. The main
+    // side wall segments stop short of the alcove doorways (z = 29..33).
+    fill(21, 8, 4, 21, 8, 28, RED_BRICK);
+    fill(21, 8, 34, 21, 8, 60, RED_BRICK);
+    fill(43, 8, 4, 43, 8, 28, RED_BRICK);
+    fill(43, 8, 34, 43, 8, 60, RED_BRICK);
+    fill(14, 8, 26, 14, 8, 36, RED_BRICK);
+    fill(50, 8, 26, 50, 8, 36, RED_BRICK);
+    fill(22, 8, 3, 42, 8, 3, RED_BRICK);
+    fill(22, 8, 61, 42, 8, 61, RED_BRICK);
+    // White plaster trim line flush with the wall faces at y = 10.
+    fill(21, 10, 4, 21, 10, 60, WHITE_PLASTER);
+    fill(43, 10, 4, 43, 10, 60, WHITE_PLASTER);
+    fill(14, 10, 26, 14, 10, 36, WHITE_PLASTER);
+    fill(50, 10, 26, 50, 10, 36, WHITE_PLASTER);
+    // White plaster panels on the end walls behind the end lanes.
+    fill(28, 4, 3, 36, 6, 3, WHITE_PLASTER);
+    fill(28, 4, 61, 36, 6, 61, WHITE_PLASTER);
+    // Intermittent plaster wall panels between ribs.
+    for (const pz of [10, 18, 42, 50]) {
+      fill(21, 5, pz, 21, 6, pz + 2, WHITE_PLASTER);
+      fill(43, 5, pz, 43, 6, pz + 2, WHITE_PLASTER);
+    }
+    // Doorway frames: plaster posts flanking each y = 2..8 opening and a
+    // plaster lintel at y = 9 (y = 10 is already plaster trim).
+    for (const dx of [21, 43]) {
+      fill(dx, 2, 28, dx, 8, 28, WHITE_PLASTER);
+      fill(dx, 2, 34, dx, 8, 34, WHITE_PLASTER);
+      fill(dx, 9, 28, dx, 9, 34, WHITE_PLASTER);
+    }
+    // Frame pillars 1 voxel proud of the partition on both faces.
+    fill(22, 2, 28, 22, 8, 28, WHITE_PLASTER);
+    fill(22, 2, 34, 22, 8, 34, WHITE_PLASTER);
+    fill(42, 2, 28, 42, 8, 28, WHITE_PLASTER);
+    fill(42, 2, 34, 42, 8, 34, WHITE_PLASTER);
+    fill(20, 2, 28, 20, 8, 28, WHITE_PLASTER);
+    fill(20, 2, 34, 20, 8, 34, WHITE_PLASTER);
+    fill(44, 2, 28, 44, 8, 28, WHITE_PLASTER);
+    fill(44, 2, 34, 44, 8, 34, WHITE_PLASTER);
+    // Flush gold thresholds through the doorways.
+    fill(20, 1, 29, 22, 1, 33, GOLD_METAL);
+    fill(42, 1, 29, 44, 1, 33, GOLD_METAL);
+
+    // =========================================================================
+    // 8. RECESSED CEILING LIGHTS: gold housing plate in the ceiling layer
+    //    (y = 11) with an emissive strip flush with the ceiling underside,
+    //    framed by gold rails hanging 1 voxel at y = 10. Strips alternate
+    //    warm amber and cool cyan roughly every 9 voxels along z.
+    // =========================================================================
+    const lightStrips = [
+      [6, 7, WARM_CRYSTAL],
+      [15, 16, CYAN_CRYSTAL],
+      [24, 25, WARM_CRYSTAL],
+      [34, 35, CYAN_CRYSTAL],
+      [43, 44, WARM_CRYSTAL],
+      [52, 53, CYAN_CRYSTAL],
+      [59, 60, WARM_CRYSTAL],
+    ];
+    for (const [lz0, lz1, lmat] of lightStrips) {
+      fill(27, 11, lz0 - 1, 37, 11, lz1 + 1, GOLD_METAL);
+      fill(29, 11, lz0, 35, 11, lz1, lmat);
+      fill(28, 10, lz0, 28, 10, lz1, GOLD_METAL);
+      fill(36, 10, lz0, 36, 10, lz1, GOLD_METAL);
+    }
+
+    // =========================================================================
+    // 9. SKYLIGHT VENT SLITS: diagonal slits through the junction ceiling
+    //    (y = 11..12, z = 29..33), the only opening in the shell. A gold
+    //    vent plate and a raised curb ring frame the slits.
+    // =========================================================================
+    fill(26, 11, 29, 38, 11, 33, GOLD_METAL);
+    for (let x = 25; x <= 39; x++) {
+      set(x, 13, 28, GOLD_METAL);
+      set(x, 13, 34, GOLD_METAL);
+    }
+    for (let z = 28; z <= 34; z++) {
+      set(25, 13, z, GOLD_METAL);
+      set(39, 13, z, GOLD_METAL);
+    }
+    for (let i = 0; i < 5; i++) {
+      const vz = 29 + i;
+      carve(26 + i, 11, vz, 26 + i, 12, vz, AIR);
+      carve(29 + i, 11, vz, 29 + i, 12, vz, AIR);
+      carve(32 + i, 11, vz, 32 + i, 12, vz, AIR);
+    }
+
+    // =========================================================================
+    // 10. TACTICAL COVER: heavy crates, waist-high barriers, backstops.
+    //     Heights are 3 voxels (y = 2..4) for crates and 2 voxels
+    //     (y = 2..3) for barriers, staggered off the central lanes and
+    //     clear of every spawn and target slot column.
+    // =========================================================================
+    // Heavy gold crates with stone caps.
+    fill(36, 2, 18, 38, 3, 19, GOLD_METAL);
+    fill(36, 4, 18, 38, 4, 19, STONE);
+    fill(26, 2, 40, 28, 3, 41, GOLD_METAL);
+    fill(26, 4, 40, 28, 4, 41, STONE);
+    fill(24, 2, 49, 26, 3, 50, GOLD_METAL);
+    fill(24, 4, 49, 26, 4, 50, STONE);
+    // Low stone barriers with red brick caps.
+    fill(25, 2, 23, 28, 3, 23, STONE);
+    fill(25, 3, 23, 28, 3, 23, RED_BRICK);
+    fill(38, 2, 28, 40, 3, 29, STONE);
+    fill(38, 3, 28, 40, 3, 28, RED_BRICK);
+    fill(24, 2, 34, 26, 3, 35, STONE);
+    fill(24, 3, 34, 26, 3, 34, RED_BRICK);
+    fill(30, 2, 35, 34, 3, 35, STONE);
+    fill(30, 3, 35, 34, 3, 35, RED_BRICK);
+    fill(36, 2, 38, 39, 3, 38, STONE);
+    fill(36, 3, 38, 39, 3, 38, RED_BRICK);
+    fill(38, 2, 51, 40, 3, 52, STONE);
+    fill(38, 3, 51, 40, 3, 51, RED_BRICK);
+    fill(27, 2, 54, 29, 3, 54, STONE);
+    fill(27, 3, 54, 29, 3, 54, RED_BRICK);
+    // Cover tucked inside the choke sections, off the center lane.
+    fill(26, 2, 13, 27, 3, 14, STONE);
+    fill(37, 2, 45, 38, 3, 46, STONE);
+    // Red brick backstops against the alcove outer walls and end walls.
+    fill(15, 2, 29, 15, 4, 33, RED_BRICK);
+    fill(49, 2, 29, 49, 4, 33, RED_BRICK);
+    fill(28, 2, 4, 36, 3, 4, RED_BRICK);
+    fill(28, 2, 60, 36, 3, 60, RED_BRICK);
+    // Small gold crates inside the alcoves, clear of the doorway frames.
+    fill(18, 2, 34, 19, 3, 35, GOLD_METAL);
+    fill(45, 2, 27, 46, 3, 28, GOLD_METAL);
+
+    this._rebuildOccupancy();
+    this.markDirtyFull();
+    return this;
+  }
+
+  /**
+   * Player spawn inside the south end of the corridor, standing on the
+   * floor (top at y = 1) and looking north along -Z down the hallway.
+   * Voxels (32, 2..5, 56) are AIR and the voxel at y = 1 is solid.
+   */
+  getCorridorSpawn() {
+    return { x: 32.0, y: 2.0, z: 56.0, yaw: 0.0, pitch: 0.0 };
+  }
+
+  /**
+   * Tactical target slots along the corridor lanes, the choke sections,
+   * the central junction, and both flanking alcoves. Every slot stands
+   * at y = 2.0 on the solid floor top (y = 1) with clear AIR headroom,
+   * and each patrol range along its axis stays in open floor space.
+   */
+  getCorridorTargetSlots() {
+    return [
+      { x: 32, y: 2.0, z: 8, patrolAxis: 'z', range: 3 },
+      { x: 27, y: 2.0, z: 19, patrolAxis: 'z', range: 3 },
+      { x: 37, y: 2.0, z: 21, patrolAxis: 'x', range: 2 },
+      { x: 32, y: 2.0, z: 14, patrolAxis: 'z', range: 2 },
+      { x: 27, y: 2.0, z: 31, patrolAxis: 'x', range: 3 },
+      { x: 37, y: 2.0, z: 31, patrolAxis: 'x', range: 3 },
+      { x: 17, y: 2.0, z: 31, patrolAxis: 'z', range: 2 },
+      { x: 47, y: 2.0, z: 31, patrolAxis: 'z', range: 2 },
+      { x: 29, y: 2.0, z: 39, patrolAxis: 'z', range: 3 },
+      { x: 36, y: 2.0, z: 42, patrolAxis: 'z', range: 3 },
+      { x: 32, y: 2.0, z: 45, patrolAxis: 'z', range: 2 },
+      { x: 36, y: 2.0, z: 54, patrolAxis: 'z', range: 3 },
+    ];
   }
 
   /**
