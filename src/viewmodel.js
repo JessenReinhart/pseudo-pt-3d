@@ -35,6 +35,13 @@ const VIEW_FOV = 65;
 const VIEW_NEAR = 0.03;
 const VIEW_FAR = 100;
 const TARGET_LENGTH = 1.45;
+// Classic FPS (CS-style) framing: the weapon body sits in the bottom-right
+// quadrant with its lower half cropped by the screen edge, and the muzzle
+// reaches toward screen centre. View space is +Y up, -Z forward; with
+// VIEW_FOV = 65 the visible half-height at z = -0.55 is ~0.35, so y = -0.30
+// puts the body centre ~86% down the screen while the muzzle end (z = -1.275,
+// half-height ~0.81) still projects only ~37% down and slightly right of centre.
+const BASE_POSITION = [0.26, -0.3, -0.55];
 const RELOAD_DURATION = 2.4;
 const DRAW_DURATION = 0.45;
 const FIRE_FLASH_DURATION = 0.16;
@@ -382,8 +389,8 @@ export class ViewmodelRenderer {
     this.gl = gl;
     const base = options.basePosition;
     this.basePosition = Array.isArray(base) && base.length >= 3
-      ? [num(base[0]) || 0.22, num(base[1]) || -0.2, num(base[2]) || -0.55]
-      : [0.22, -0.2, -0.55];
+      ? [num(base[0]) ?? BASE_POSITION[0], num(base[1]) ?? BASE_POSITION[1], num(base[2]) ?? BASE_POSITION[2]]
+      : BASE_POSITION.slice();
 
     this._cache = new Map();
     this._entries = new Map();
