@@ -88,6 +88,7 @@ export const WEAPON_ORDER = Object.freeze(['ak47', 'm4a1', 'mp5', 'deagle', 'kni
 // cycle with world.js; the ids are the stable VoxelWorld data contract).
 const AIR = 0;
 const STONE = 1;
+const RED_BRICK = 2;
 const GOLD_METAL = 5;
 const WARM_CRYSTAL = 6;
 const CYAN_CRYSTAL = 7;
@@ -95,7 +96,7 @@ const CYAN_CRYSTAL = 7;
 // Bot voxel footprint.
 const BOT_WIDE_W = 2;
 const BOT_SLIM_W = 1;
-const BOT_H = 3;
+const BOT_H = 4;
 const BOT_D = 1;
 
 // Player capsule-ish AABB.
@@ -575,7 +576,9 @@ export class FpsGame {
       return (bot.alert || bot.muzzle > 0) ? WARM_CRYSTAL : CYAN_CRYSTAL;
     }
     if (bot.hitFlash > 0) return WARM_CRYSTAL;
-    return dy === 0 ? GOLD_METAL : STONE;
+    // Legs gold, torso high-contrast red tactical armor (never concrete STONE,
+    // which blends into corridor walls/crates).
+    return dy === 0 ? GOLD_METAL : RED_BRICK;
   }
 
   _commitBot(bot, force = false) {

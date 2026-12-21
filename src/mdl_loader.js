@@ -248,6 +248,11 @@ export function parseGoldSrcMDL(buffer) {
     for (let c = 0; c < 6; c++) controller.push(i32(o + 36 + c * 4));
     const value = [];
     for (let c = 0; c < 6; c++) value.push(f32(o + 64 + c * 4));
+    const scale = [];
+    for (let c = 0; c < 6; c++) {
+      const sv = f32(o + 88 + c * 4);
+      scale.push(Number.isFinite(sv) ? sv : 0);
+    }
     if (!value.every(Number.isFinite)) {
       throw new Error(`GoldSrc MDL: bone ${i} ("${boneName}") has non-finite value`);
     }
@@ -286,6 +291,7 @@ export function parseGoldSrcMDL(buffer) {
       name: boneName,
       parent,
       value,
+      scale,
       bonecontroller: controller,
       matrix,
       position: cpos,
@@ -293,23 +299,36 @@ export function parseGoldSrcMDL(buffer) {
     });
   }
 
-  // ---- sequences (metadata; animation lives in external .seq here) --
+  // ---- sequences (verified inline GoldSrc mstudioseqdesc_t offsets) ----
   const sequences = [];
   checkRange(seqindex, Math.max(0, numseq) * SEQ_SIZE, 'sequences');
   for (let i = 0; i < numseq; i++) {
     const o = seqindex + i * SEQ_SIZE;
-    const bboxmin = [f32(o + 92), f32(o + 96), f32(o + 100)];
-    const bboxmax = [f32(o + 104), f32(o + 108), f32(o + 112)];
+    const bboxmin = [f32(o + 96), f32(o + 100), f32(o + 104)];
+    const bboxmax = [f32(o + 108), f32(o + 112), f32(o + 116)];
+    const numframes = i32(o + 56);
+    const numblends = i32(o + 120);
+    const animindex = i32(o + 124);
+    const seqgroup = i32(o + 148);
+    const hasInlineAnim = seqgroup === 0
+      && numframes > 0
+      && numblends > 0
+      && animindex > 0
+      && animindex + numbones * 12 <= view.byteLength;
     sequences.push({
+      index: i,
       name: readCString(view, o, 32),
       fps: f32(o + 32),
       flags: i32(o + 36),
       activity: i32(o + 40),
       actweight: i32(o + 44),
-      numframes: i32(o + 48),
-      numblends: i32(o + 52),
-      animindex: i32(o + 56),
-      blendtype: [i32(o + 60), i32(o + 64)],
+      numevents: i32(o + 48),
+      eventindex: i32(o + 52),
+      numframes,
+      numblends,
+      animindex,
+      seqgroup,
+      hasInlineAnim,
       bboxmin,
       bboxmax,
     });
@@ -455,6 +474,9 @@ export function parseGoldSrcMDL(buffer) {
 
       const positions = new Float32Array(triTotal * 9);
       const normals = new Float32Array(triTotal * 9);
+      const localPositions = new Float32Array(triTotal * 9);
+      const localNormals = new Float32Array(triTotal * 9);
+      const boneIndices = new Float32Array(triTotal * 3);
       const uvs = new Float32Array(triTotal * 6);
       const indices = new Uint32Array(triTotal * 3);
       let vo = 0; // expanded vertex cursor
@@ -468,11 +490,19 @@ export function parseGoldSrcMDL(buffer) {
           positions[vo * 3] = skinnedPos[vi * 3];
           positions[vo * 3 + 1] = skinnedPos[vi * 3 + 1];
           positions[vo * 3 + 2] = skinnedPos[vi * 3 + 2];
+          localPositions[vo * 3] = f32(vertindex + vi * 12);
+          localPositions[vo * 3 + 1] = f32(vertindex + vi * 12 + 4);
+          localPositions[vo * 3 + 2] = f32(vertindex + vi * 12 + 8);
+          const vb = u8(vertinfoindex + vi);
+          boneIndices[vo] = vb < numbones ? vb : 0;
         }
         if (ni >= 0 && ni < numnorms) {
           normals[vo * 3] = skinnedNorm[ni * 3];
           normals[vo * 3 + 1] = skinnedNorm[ni * 3 + 1];
           normals[vo * 3 + 2] = skinnedNorm[ni * 3 + 2];
+          localNormals[vo * 3] = f32(normindex + ni * 12);
+          localNormals[vo * 3 + 1] = f32(normindex + ni * 12 + 4);
+          localNormals[vo * 3 + 2] = f32(normindex + ni * 12 + 8);
         }
         uvs[vo * 2] = s / texW;
         uvs[vo * 2 + 1] = t / texH;
@@ -514,6 +544,9 @@ export function parseGoldSrcMDL(buffer) {
         bodypartName: bpName,
         positions,
         normals,
+        localPositions,
+        localNormals,
+        boneIndices,
         uvs,
         indices,
         textureIndex,
@@ -548,6 +581,140 @@ export function parseGoldSrcMDL(buffer) {
     size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
   };
 
+  // ---- inline RLE skeletal animation evaluator ------------------------
+  const _poseRot = new Float32Array(Math.max(0, numbones) * 9);
+  const _posePos = new Float32Array(Math.max(0, numbones) * 3);
+  const _localRot = new Float32Array(9);
+
+  function decodeAnimChannel(base, off, frame) {
+    if (off === 0) return 0;
+    let ptr = base + off;
+    if (ptr < 0 || ptr + 2 > view.byteLength) return 0;
+    let k = frame;
+    let guard = 0;
+    while (guard++ < 512) {
+      const valid = view.getUint8(ptr);
+      const total = view.getUint8(ptr + 1);
+      if (total === 0) return 0;
+      if (k < total) {
+        const idx = k < valid ? k : (valid - 1);
+        const valOff = ptr + 2 + idx * 2;
+        if (idx < 0 || valOff + 2 > view.byteLength) return 0;
+        return view.getInt16(valOff, true);
+      }
+      k -= total;
+      ptr += 2 + valid * 2;
+      if (ptr + 2 > view.byteLength) return 0;
+    }
+    return 0;
+  }
+
+  function lerpAngle(a, b, t) {
+    let diff = b - a;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    return a + diff * t;
+  }
+
+  function evaluatePose(seqIndex, frame, outMatrices) {
+    const seq = sequences[seqIndex];
+    if (!seq || !seq.hasInlineAnim || numbones <= 0) {
+      for (let i = 0; i < numbones; i++) {
+        outMatrices.set(bones[i].matrix, i * 16);
+      }
+      return outMatrices;
+    }
+    const maxFrame = Math.max(0, seq.numframes - 1);
+    const clampedFrame = Math.max(0, Math.min(maxFrame, Number.isFinite(frame) ? frame : 0));
+    const f0 = Math.floor(clampedFrame);
+    const f1 = Math.min(maxFrame, f0 + 1);
+    const frac = clampedFrame - f0;
+    const animBase = seq.animindex;
+
+    for (let b = 0; b < numbones; b++) {
+      const bone = bones[b];
+      const base = animBase + b * 12;
+      const val = bone.value;
+      const scl = bone.scale;
+
+      let px = val[0], py = val[1], pz = val[2];
+      let rx = val[3], ry = val[4], rz = val[5];
+      if (base >= 0 && base + 12 <= view.byteLength) {
+        const o0 = view.getUint16(base + 0, true);
+        const o1 = view.getUint16(base + 2, true);
+        const o2 = view.getUint16(base + 4, true);
+        const o3 = view.getUint16(base + 6, true);
+        const o4 = view.getUint16(base + 8, true);
+        const o5 = view.getUint16(base + 10, true);
+
+        const x0 = val[0] + decodeAnimChannel(base, o0, f0) * scl[0];
+        const y0 = val[1] + decodeAnimChannel(base, o1, f0) * scl[1];
+        const z0 = val[2] + decodeAnimChannel(base, o2, f0) * scl[2];
+        const a0 = val[3] + decodeAnimChannel(base, o3, f0) * scl[3];
+        const b0 = val[4] + decodeAnimChannel(base, o4, f0) * scl[4];
+        const c0 = val[5] + decodeAnimChannel(base, o5, f0) * scl[5];
+
+        if (frac > 1e-4 && f1 !== f0) {
+          const x1 = val[0] + decodeAnimChannel(base, o0, f1) * scl[0];
+          const y1 = val[1] + decodeAnimChannel(base, o1, f1) * scl[1];
+          const z1 = val[2] + decodeAnimChannel(base, o2, f1) * scl[2];
+          const a1 = val[3] + decodeAnimChannel(base, o3, f1) * scl[3];
+          const b1 = val[4] + decodeAnimChannel(base, o4, f1) * scl[4];
+          const c1 = val[5] + decodeAnimChannel(base, o5, f1) * scl[5];
+          px = x0 + (x1 - x0) * frac;
+          py = y0 + (y1 - y0) * frac;
+          pz = z0 + (z1 - z0) * frac;
+          rx = lerpAngle(a0, a1, frac);
+          ry = lerpAngle(b0, b1, frac);
+          rz = lerpAngle(c0, c1, frac);
+        } else {
+          px = x0; py = y0; pz = z0;
+          rx = a0; ry = b0; rz = c0;
+        }
+      }
+
+      eulerToMat3(rx, ry, rz, _localRot, 0);
+      const rOff = b * 9;
+      const pOff = b * 3;
+      const parent = bone.parent;
+      if (parent >= 0 && parent < b) {
+        const prOff = parent * 9;
+        const ppOff = parent * 3;
+        mulMat3(_poseRot, prOff, _localRot, 0, _poseRot, rOff);
+        const tp0 = _poseRot[prOff + 0] * px + _poseRot[prOff + 1] * py + _poseRot[prOff + 2] * pz;
+        const tp1 = _poseRot[prOff + 3] * px + _poseRot[prOff + 4] * py + _poseRot[prOff + 5] * pz;
+        const tp2 = _poseRot[prOff + 6] * px + _poseRot[prOff + 7] * py + _poseRot[prOff + 8] * pz;
+        _posePos[pOff + 0] = tp0 + _posePos[ppOff + 0];
+        _posePos[pOff + 1] = tp1 + _posePos[ppOff + 1];
+        _posePos[pOff + 2] = tp2 + _posePos[ppOff + 2];
+      } else {
+        _poseRot.set(_localRot, rOff);
+        _posePos[pOff + 0] = px;
+        _posePos[pOff + 1] = py;
+        _posePos[pOff + 2] = pz;
+      }
+
+      const mOff = b * 16;
+      outMatrices[mOff + 0] = _poseRot[rOff + 0];
+      outMatrices[mOff + 1] = _poseRot[rOff + 3];
+      outMatrices[mOff + 2] = _poseRot[rOff + 6];
+      outMatrices[mOff + 3] = 0;
+      outMatrices[mOff + 4] = _poseRot[rOff + 1];
+      outMatrices[mOff + 5] = _poseRot[rOff + 4];
+      outMatrices[mOff + 6] = _poseRot[rOff + 7];
+      outMatrices[mOff + 7] = 0;
+      outMatrices[mOff + 8] = _poseRot[rOff + 2];
+      outMatrices[mOff + 9] = _poseRot[rOff + 5];
+      outMatrices[mOff + 10] = _poseRot[rOff + 8];
+      outMatrices[mOff + 11] = 0;
+      outMatrices[mOff + 12] = _posePos[pOff + 0];
+      outMatrices[mOff + 13] = _posePos[pOff + 1];
+      outMatrices[mOff + 14] = _posePos[pOff + 2];
+      outMatrices[mOff + 15] = 1;
+    }
+    return outMatrices;
+  }
+
   return {
     name,
     version,
@@ -556,6 +723,7 @@ export function parseGoldSrcMDL(buffer) {
     textures,
     meshes,
     bounds,
+    evaluatePose,
     header: {
       numbones, boneindex, numseq, seqindex,
       numtextures, textureindex, texturedataindex,

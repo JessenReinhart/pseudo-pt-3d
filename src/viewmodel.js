@@ -32,28 +32,42 @@ import { createFallbackWeaponMesh, loadGoldSrcMDL } from './mdl_loader.js';
 
 const DEG = Math.PI / 180;
 const VIEW_FOV = 65;
-const VIEW_NEAR = 0.1;
+const VIEW_NEAR = 0.03;
 const VIEW_FAR = 100;
 const TARGET_LENGTH = 1.45;
 const RELOAD_DURATION = 2.4;
 const DRAW_DURATION = 0.45;
 const FIRE_FLASH_DURATION = 0.16;
+const MAX_BONES = 72;
 
 const VERT_SRC = `#version 300 es
 layout(location = 0) in vec3 aPosition;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
+layout(location = 3) in float aBoneIdx;
 uniform mat4 uMVP;
 uniform mat4 uModelView;
+uniform float uUseSkinning;
+uniform mat4 uBones[${MAX_BONES}];
 out vec3 vNormal;
 out vec3 vViewPos;
 out vec2 vUV;
 void main() {
-  vec4 viewPos = uModelView * vec4(aPosition, 1.0);
+  vec3 pos = aPosition;
+  vec3 norm = aNormal;
+  if (uUseSkinning > 0.5) {
+    int bi = clamp(int(aBoneIdx + 0.5), 0, ${MAX_BONES - 1});
+    mat4 bm = uBones[bi];
+    vec3 gp = (bm * vec4(aPosition, 1.0)).xyz;
+    vec3 gn = mat3(bm) * aNormal;
+    pos = vec3(gp.x, gp.z, gp.y);
+    norm = vec3(gn.x, gn.z, gn.y);
+  }
+  vec4 viewPos = uModelView * vec4(pos, 1.0);
   vViewPos = viewPos.xyz;
-  vNormal = mat3(uModelView) * aNormal;
+  vNormal = mat3(uModelView) * norm;
   vUV = aUV;
-  gl_Position = uMVP * vec4(aPosition, 1.0);
+  gl_Position = uMVP * vec4(pos, 1.0);
 }
 `;
 
@@ -295,6 +309,73 @@ function tintForWeapon(weaponId) {
   return FALLBACK_TINTS[h % FALLBACK_TINTS.length];
 }
 
+function seqFrameCount(s) {
+  return s ? (s.numframes ?? s.numFrames ?? 0) : 0;
+}
+
+function seqLabel(s) {
+  return String((s && (s.name ?? s.label)) || '').toLowerCase();
+}
+
+function buildAnimMap(sequences) {
+  const map = { idle: -1, shoot: [], reload: -1, draw: -1 };
+  if (!Array.isArray(sequences)) return map;
+  const usable = (s) => Boolean(s && s.hasInlineAnim && seqFrameCount(s) > 0);
+
+  for (let i = 0; i < sequences.length; i++) {
+    const s = sequences[i];
+    if (!usable(s)) continue;
+    const label = seqLabel(s);
+    if (map.idle < 0 && (label === 'idle' || label === 'idle1' || label === 'juan14arg')) {
+      map.idle = i;
+    } else if (map.idle < 0 && label.startsWith('idle') && !label.includes('unsil')) {
+      map.idle = i;
+    }
+    if (label.startsWith('shoot') && !label.includes('unsil') && !label.includes('empty')) {
+      map.shoot.push(i);
+    } else if (label === 'slash1' || label === 'slash2' || label === 'stab') {
+      map.shoot.push(i);
+    }
+    if (map.reload < 0 && label === 'reload') {
+      map.reload = i;
+    }
+    if (map.draw < 0 && label === 'draw') {
+      map.draw = i;
+    }
+  }
+  if (map.idle < 0) {
+    const first = sequences.findIndex(usable);
+    if (first >= 0) map.idle = first;
+  }
+  if (map.reload < 0) {
+    const idx = sequences.findIndex((s) => {
+      const label = seqLabel(s);
+      return usable(s) && label.includes('reload') && !label.includes('unsil');
+    });
+    if (idx >= 0) map.reload = idx;
+  }
+  if (map.draw < 0) {
+    const idx = sequences.findIndex((s) => {
+      const label = seqLabel(s);
+      return usable(s) && label.includes('draw') && !label.includes('unsil');
+    });
+    if (idx >= 0) map.draw = idx;
+  }
+  return map;
+}
+
+function makeIdentityBoneArray() {
+  const arr = new Float32Array(MAX_BONES * 16);
+  for (let i = 0; i < MAX_BONES; i++) {
+    const o = i * 16;
+    arr[o] = 1;
+    arr[o + 5] = 1;
+    arr[o + 10] = 1;
+    arr[o + 15] = 1;
+  }
+  return arr;
+}
+
 export class ViewmodelRenderer {
   constructor(gl, options = {}) {
     if (!gl) throw new Error('ViewmodelRenderer: gl context is required');
@@ -320,6 +401,13 @@ export class ViewmodelRenderer {
     this._reloadStart = -1e9;
     this._drawStart = -1e9;
     this._shotCount = 0;
+    this._activeSeq = -1;
+    this._activeSeqStart = -1e9;
+    this._activeSeqDuration = 0;
+    this._activeSeqFps = 30;
+    this._activeSeqWeapon = null;
+    this._activeSeqKind = 'idle';
+    this._pendingAnim = null;
     this._lastTime = null;
     this._bobPhase = 0;
     this._bobAmp = 0;
@@ -536,20 +624,29 @@ export class ViewmodelRenderer {
       glTextures.push(glTex);
     }
 
+    const animMap = !isFallback && typeof model.evaluatePose === 'function'
+      ? buildAnimMap(model.sequences)
+      : { idle: -1, shoot: [], reload: -1, draw: -1 };
+    const hasInlineAnim = !isFallback && typeof model.evaluatePose === 'function' && animMap.idle >= 0;
+
     const draws = [];
     for (const mesh of model.meshes) {
       if (!mesh.indices || mesh.indices.length === 0) continue;
       if (!mesh.positions || mesh.positions.length === 0) continue;
+      const useSkin = Boolean(hasInlineAnim && mesh.localPositions && mesh.localNormals && mesh.boneIndices);
+      const posData = useSkin ? mesh.localPositions : mesh.positions;
+      const normData = useSkin ? mesh.localNormals : mesh.normals;
+
       const vao = gl.createVertexArray();
       gl.bindVertexArray(vao);
       const posBuf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, posData, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
       const normBuf = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, normBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, mesh.normals, gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, normData, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(1);
       gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
       const uvBuf = gl.createBuffer();
@@ -557,20 +654,54 @@ export class ViewmodelRenderer {
       gl.bufferData(gl.ARRAY_BUFFER, mesh.uvs, gl.STATIC_DRAW);
       gl.enableVertexAttribArray(2);
       gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 0, 0);
+      const buffers = [posBuf, normBuf, uvBuf];
+      if (useSkin) {
+        const boneBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, boneBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, mesh.boneIndices, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribPointer(3, 1, gl.FLOAT, false, 0, 0);
+        buffers.push(boneBuf);
+      } else {
+        gl.disableVertexAttribArray(3);
+        gl.vertexAttrib1f(3, 0);
+      }
       const idxBuf = gl.createBuffer();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuf);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+      buffers.push(idxBuf);
       draws.push({
         vao,
-        buffers: [posBuf, normBuf, uvBuf, idxBuf],
+        buffers,
         indexCount: mesh.indices.length,
         textureIndex: mesh.textureIndex,
+        useSkin,
       });
     }
 
     this._restoreState(saved);
 
-    const bounds = model.bounds || null;
+    let bounds = model.bounds || null;
+    if (hasInlineAnim && Array.isArray(model.sequences) && model.sequences[animMap.idle]) {
+      const seq = model.sequences[animMap.idle];
+      const bmin = seq.bboxmin;
+      const bmax = seq.bboxmax;
+      if (Array.isArray(bmin) && Array.isArray(bmax)
+        && bmin.length >= 3 && bmax.length >= 3) {
+        // Sequence bboxes are raw GoldSrc (x, y, z); convert to the shader's
+        // posed space (x, z, y), preserving per-axis min/max ordering.
+        const a = [bmin[0], bmin[2], bmin[1]];
+        const b = [bmax[0], bmax[2], bmax[1]];
+        const min = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2])];
+        const max = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2])];
+        bounds = {
+          min,
+          max,
+          center: [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2],
+          size: [max[0] - min[0], max[1] - min[1], max[2] - min[2]],
+        };
+      }
+    }
     let scale = 1;
     let center = [0, 0, 0];
     if (!isFallback && bounds && bounds.size) {
@@ -588,6 +719,9 @@ export class ViewmodelRenderer {
       center,
       tint: tintForWeapon(weaponId),
       triangleCount: draws.reduce((s, d) => s + d.indexCount / 3, 0),
+      animMap,
+      hasInlineAnim,
+      boneMatrices: hasInlineAnim ? makeIdentityBoneArray() : null,
     };
   }
 
@@ -616,18 +750,91 @@ export class ViewmodelRenderer {
 
   triggerFire(timeSec) {
     const t = num(timeSec);
-    this._fireStart = t !== undefined ? t : nowSeconds();
+    const ts = t !== undefined ? t : nowSeconds();
+    this._fireStart = ts;
     this._shotCount++;
+    this._pendingAnim = { kind: 'shoot', time: ts, shotIndex: this._shotCount - 1 };
   }
 
   triggerReload(timeSec) {
     const t = num(timeSec);
-    this._reloadStart = t !== undefined ? t : nowSeconds();
+    const ts = t !== undefined ? t : nowSeconds();
+    this._reloadStart = ts;
+    this._pendingAnim = { kind: 'reload', time: ts, shotIndex: 0 };
   }
 
   triggerDraw(timeSec) {
     const t = num(timeSec);
-    this._drawStart = t !== undefined ? t : nowSeconds();
+    const ts = t !== undefined ? t : nowSeconds();
+    this._drawStart = ts;
+    this._pendingAnim = { kind: 'draw', time: ts, shotIndex: 0 };
+  }
+
+  _updatePose(entry, tNow) {
+    if (!entry.hasInlineAnim || !entry.boneMatrices) return false;
+    const map = entry.animMap;
+    const seqs = entry.model.sequences || [];
+
+    if (this._activeSeqWeapon !== entry.weaponId) {
+      this._activeSeqWeapon = entry.weaponId;
+      this._activeSeq = map.idle;
+      this._activeSeqKind = 'idle';
+      this._activeSeqStart = tNow;
+      this._activeSeqDuration = 0;
+      this._activeSeqFps = 0;
+    }
+
+    if (this._pendingAnim) {
+      const pend = this._pendingAnim;
+      this._pendingAnim = null;
+      let chosen = -1;
+      if (pend.kind === 'shoot' && map.shoot.length > 0) {
+        chosen = map.shoot[pend.shotIndex % map.shoot.length];
+      } else if (pend.kind === 'reload' && map.reload >= 0) {
+        chosen = map.reload;
+      } else if (pend.kind === 'draw' && map.draw >= 0) {
+        chosen = map.draw;
+      }
+      if (chosen >= 0 && seqs[chosen]) {
+        const s = seqs[chosen];
+        const fps = s.fps > 0 ? s.fps : 30;
+        const nFrames = seqFrameCount(s);
+        this._activeSeq = chosen;
+        this._activeSeqKind = pend.kind;
+        this._activeSeqStart = pend.time;
+        this._activeSeqFps = fps;
+        this._activeSeqDuration = nFrames > 1 ? (nFrames - 1) / fps : 0;
+      }
+    }
+
+    let seqIdx = this._activeSeq;
+    let frame = 0;
+    if (this._activeSeqKind !== 'idle' && seqIdx >= 0 && seqs[seqIdx]) {
+      const age = Math.max(0, tNow - this._activeSeqStart);
+      if (this._activeSeqDuration > 0 && age >= this._activeSeqDuration) {
+        this._activeSeq = map.idle;
+        this._activeSeqKind = 'idle';
+        this._activeSeqDuration = 0;
+        seqIdx = map.idle;
+      } else {
+        const nFrames = seqFrameCount(seqs[seqIdx]);
+        frame = Math.min(Math.max(0, nFrames - 1), age * this._activeSeqFps);
+      }
+    }
+
+    if (this._activeSeqKind === 'idle' && seqIdx >= 0 && seqs[seqIdx]) {
+      const s = seqs[seqIdx];
+      const nFrames = seqFrameCount(s);
+      if (s.fps > 0 && nFrames > 1) {
+        frame = (Math.max(0, tNow) * s.fps) % nFrames;
+      } else {
+        frame = 0;
+      }
+    }
+
+    if (seqIdx < 0) return false;
+    entry.model.evaluatePose(seqIdx, frame, entry.boneMatrices);
+    return true;
   }
 
   render(weaponId, state = {}) {
@@ -685,11 +892,15 @@ export class ViewmodelRenderer {
     const flash = Math.max(clamp(Math.abs(flashState), 0, 2), clamp(flashProc, 0, 1));
     const recoilSide = (this._shotCount % 2 === 0 ? 1 : -1) * 0.012 * recoil;
 
+    const skinned = this._updatePose(entry, tNow);
+    const useInlineReload = skinned && entry.animMap.reload >= 0;
+    const useInlineDraw = skinned && entry.animMap.draw >= 0;
+
     const reloadAge = tNow - this._reloadStart;
     let reloadDip = 0;
     let reloadRoll = 0;
     let reloadPitch = 0;
-    if (reloadAge >= 0 && reloadAge < RELOAD_DURATION) {
+    if (!useInlineReload && reloadAge >= 0 && reloadAge < RELOAD_DURATION) {
       const p = reloadAge / RELOAD_DURATION;
       const env = Math.sin(p * Math.PI);
       reloadDip = -0.17 * env;
@@ -700,7 +911,7 @@ export class ViewmodelRenderer {
     const drawAge = tNow - this._drawStart;
     let drawDrop = 0;
     let drawPitch = 0;
-    if (drawAge >= 0 && drawAge < DRAW_DURATION) {
+    if (!useInlineDraw && drawAge >= 0 && drawAge < DRAW_DURATION) {
       const p = easeOutCubic(clamp(drawAge / DRAW_DURATION, 0, 1));
       drawDrop = -0.38 * (1 - p);
       drawPitch = -0.55 * (1 - p);
@@ -723,6 +934,13 @@ export class ViewmodelRenderer {
     mat4Multiply(mv, mv, this._tmpB);
     mat4Scaling(this._tmpB, entry.scale);
     mat4Multiply(mv, mv, this._tmpB);
+    if (entry.hasInlineAnim) {
+      // GoldSrc posed idle weapons point along +X (barrel) with +Z up;
+      // the skinned shader swaps to (x, z, y), so RotY(+PI/2) sends the
+      // barrel down -Z (forward) while preserving screen-right and up.
+      mat4RotY(this._tmpB, Math.PI / 2);
+      mat4Multiply(mv, mv, this._tmpB);
+    }
     mat4Translation(this._tmpB, -entry.center[0], -entry.center[1], -entry.center[2]);
     mat4Multiply(mv, mv, this._tmpB);
 
@@ -779,12 +997,16 @@ export class ViewmodelRenderer {
     gl.uniform1f(this._loc(prog, 'uFlashIntensity'), flash);
     gl.uniform1f(this._loc(prog, 'uExposure'), exposure);
     gl.uniform1i(this._loc(prog, 'uTexture'), 0);
+    if (entry.hasInlineAnim && entry.boneMatrices) {
+      gl.uniformMatrix4fv(this._loc(prog, 'uBones[0]'), false, entry.boneMatrices);
+    }
 
     gl.activeTexture(gl.TEXTURE0);
     for (const draw of entry.draws) {
       const useTex = draw.textureIndex >= 0 && draw.textureIndex < entry.textures.length;
       gl.bindTexture(gl.TEXTURE_2D, useTex ? entry.textures[draw.textureIndex] : this._dummyTex);
       gl.uniform1f(this._loc(prog, 'uUseTexture'), useTex ? 1 : 0);
+      gl.uniform1f(this._loc(prog, 'uUseSkinning'), draw.useSkin ? 1 : 0);
       const tint = useTex ? [1, 1, 1] : entry.tint;
       gl.uniform3f(this._loc(prog, 'uTint'), tint[0], tint[1], tint[2]);
       gl.bindVertexArray(draw.vao);
