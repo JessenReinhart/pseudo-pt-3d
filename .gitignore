@@ -2,3 +2,14 @@
 .env
 .env.*
 !.env.example
+
+# Debug repro artifacts (screenshots, pixel dumps, repro output)
+/repro-shadows/
+/repro-shadows.mjs
+gun_*.png
+gun_pixels.txt
+
+# Local deps and platform files
+node_modules/
+package-lock.json
+/Microsoft/
