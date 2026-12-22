@@ -27,13 +27,17 @@ uniform vec3 uSunDir;
 uniform float uSunIntensity;
 uniform int uFrameIndex;
 uniform float uMaxCacheSamples;
-
+uniform float uCacheRewind; // legacy: kept for compatibility, 0 when unused
+uniform vec3 uCacheSunDir; // stamped: sun dir the cache was baked under
 layout(location = 0) out vec4 oCache;
 
 const float PI = 3.141592653589793;
 const float INV_PI = 0.3183098861837907;
 const float MAX_CACHE_RADIANCE = 3.5;
-const int MAX_DDA_STEPS = 192;
+const int MAX_DDA_STEPS = 256; // 64+64+64 cell crossings covers full diagonal
+// Bake-stamp tolerance: uCacheSunDir is stored per probe; a mismatch beyond
+// this dot product means the sun moved and the whole tile re-bakes.
+const float SUN_STAMP_MATCH = 0.9995;
 
 const vec3 PALETTE[9] = vec3[9](
   vec3(0.50, 0.50, 0.50),
@@ -429,9 +433,24 @@ void main() {
   ivec2 px = ivec2(gl_FragCoord.xy);
   vec4 prev = texelFetch(uPrevCache, px, 0);
 
-  // Semi-Baked Convergence Freeze: 0 rays traced once converged.
-  if (prev.a >= uMaxCacheSamples) {
-    oCache = prev;
+  // Sun-dir bake stamp: the cache stores the sun direction it was baked
+  // under in uCacheSunDir. When the CPU detects a mismatch (sun moved), it
+  // clears the stamp and every probe fully re-bakes instead of blending
+  // stale sun-lit radiance into the new lighting.
+  bool sunMismatch = dot(normalize(uCacheSunDir + vec3(1e-6)), normalize(uSunDir)) < SUN_STAMP_MATCH;
+
+  // Semi-Baked Convergence Freeze: 0 rays traced once converged, unless a
+  // soft re-bake rewind is pending (stale texel counts decay so they get
+  // re-traced and blended with fresh radiance) or the sun stamp mismatches
+  // (full re-bake: frozen radiance is invalid, drop it and start fresh).
+  if (prev.a >= uMaxCacheSamples && !sunMismatch) {
+    oCache = vec4(prev.rgb, max(prev.a - uCacheRewind, 0.0));
+    return;
+  }
+  if (sunMismatch && prev.a > 0.0) {
+    // Full re-bake: discard stale radiance entirely rather than blending
+    // it out over many samples (which leaves a stale-sun ghost for seconds).
+    oCache = vec4(0.0, 0.0, 0.0, 0.0);
     return;
   }
 
@@ -459,7 +478,10 @@ void main() {
     }
   }
   if (airCount < 0.5) {
-    oCache = vec4(0.0, 0.0, 0.0, uMaxCacheSamples);
+    // Fully buried probe: stays frozen and zeroed so it never leaks bright
+    // light through walls, but during a rewind its count decays so a probe
+    // that becomes air again after an edit can be re-traced.
+    oCache = vec4(0.0, 0.0, 0.0, max(prev.a - uCacheRewind, 0.0));
     return;
   }
 

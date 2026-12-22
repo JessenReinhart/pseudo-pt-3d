@@ -59,6 +59,9 @@ const ADAPTIVE_STEP = 0.05;
 const ADAPTIVE_SLOW_MS = 20.0;
 const ADAPTIVE_FAST_MS = 12.0;
 const TEMPORAL_ALPHA_ON_MOVE = 0.12;
+// Sentinel sun dir stamped when the cache has never been baked: guaranteed
+// mismatch against any unit sun, so cache_update.frag takes the clear path.
+const STAMP_NONE_SUN = [2.0, 0.0, 0.0];
 const ATROUS_PHIS = { color: 0.45, normal: 32.0, depth: 1.0 };
 
 function clamp(v, lo, hi) {
@@ -182,6 +185,9 @@ export class PseudoPathTracerEngine {
     this.cacheFBO = null;
     this.cacheIndex = 0;
     this.cacheSamples = 0;
+    // Sun direction the world cache is currently baked under. null = not
+    // yet baked (stamps a sentinel so the shader mismatch path clears it).
+    this._bakedSunDir = null;
     this._uniforms = new Map();
 
     this.cssWidth = 0;
@@ -774,6 +780,7 @@ export class PseudoPathTracerEngine {
     this.cacheFBO = [fboA, fboB];
     this.cacheIndex = 0;
     this.cacheSamples = 0;
+    this._cacheRewindRemaining = 0;
     this._clearCacheTargets();
   }
 
@@ -841,6 +848,7 @@ export class PseudoPathTracerEngine {
   invalidateCache() {
     this.cacheSamples = 0;
     this.cacheIndex = 0;
+    this._bakedSunDir = null;
     this._clearCacheTargets();
     this.resetAccumulation();
     return this;
@@ -954,6 +962,7 @@ export class PseudoPathTracerEngine {
       // high, so stale GI blends out over the next samples instead of a
       // 48-frame black/flicker stall from a hard invalidateCache().
       this.cacheSamples = Math.max(0, this.cacheSamples - SOFT_REBAKE_STEP);
+      this._cacheRewindRemaining = SOFT_REBAKE_STEP;
     } else {
       // Full volume change: static GI cache is stale, re-bake from scratch.
       this.invalidateCache();
@@ -1396,14 +1405,29 @@ export class PseudoPathTracerEngine {
 
         gl.uniform3f(this._loc(cacheProg, 'uGridSize'), this.gridSize, this.gridSize, this.gridSize);
         gl.uniform3f(this._loc(cacheProg, 'uSunDir'), sx, sy, sz);
+        // Sun-dir bake stamp: cache_update.frag compares this against the
+        // live uSunDir; a mismatch (sun moved since the bake) drops the
+        // stale radiance and re-bakes every probe from scratch. Sentinel
+        // (2,0,0) means "never baked", which always mismatches a unit sun.
+        const stamp = this._bakedSunDir || STAMP_NONE_SUN;
+        gl.uniform3f(this._loc(cacheProg, 'uCacheSunDir'), stamp[0], stamp[1], stamp[2]);
         gl.uniform1f(this._loc(cacheProg, 'uSunIntensity'), cfg.sunIntensity);
         gl.uniform1i(this._loc(cacheProg, 'uFrameIndex'), this.frameIndex);
         gl.uniform1f(this._loc(cacheProg, 'uMaxCacheSamples'), cfg.maxCacheSamples);
+        // While a soft re-bake is pending, decay stale per-texel counts so
+        // the shader freeze branch re-traces instead of copying through.
+        gl.uniform1f(this._loc(cacheProg, 'uCacheRewind'), this._cacheRewindRemaining > 0 ? SOFT_REBAKE_STEP : 0.0);
+        if (this._cacheRewindRemaining > 0) this._cacheRewindRemaining -= 1;
         this._drawFullscreen();
         this._syncCacheAtlasTo3D(this.cacheFBO[dstIndex]);
 
         this.cacheIndex = dstIndex;
         this.cacheSamples += 1;
+        // Once the bake converges, record the sun dir the cache was baked
+        // under so a later sun move can be detected via the shader stamp.
+        if (this.cacheSamples >= cfg.maxCacheSamples && this._bakedSunDir === null) {
+          this._bakedSunDir = [sx, sy, sz];
+        }
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, t.pathFBO[ndIndex]);

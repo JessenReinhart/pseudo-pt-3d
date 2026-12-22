@@ -53,9 +53,10 @@ const float INV_PI = 0.3183098861837907;
 const float MAX_BOUNCE_RADIANCE = 6.5;  // diffuse firefly cap
 const float MAX_METAL_RADIANCE = 10.0;  // mirrored gold keeps its highlights
 const float SUN_ANGLE = 0.035; // angular radius of jittered sun disk (radians)
-const int MAX_DDA_STEPS = 192; // 64+64+64 cell crossings covers full diagonal
+const int MAX_DDA_STEPS = 256; // 64+64+64 cell crossings covers full diagonal
 const int PRIMARY_STEPS = 160; // primary camera rays
-const int BOUNCE_STEPS = 96;   // shadow + indirect GI rays
+const int BOUNCE_STEPS = 96;   // indirect GI rays
+const int SHADOW_STEPS = 160;  // shadow rays: covers full grid diagonal
 const int FG_STEPS = 22;       // short-range final gather into frozen world cache
 const int SUN_PRIMARY_STEPS = 72;
 const int SUN_SECONDARY_STEPS = 48;
@@ -281,7 +282,11 @@ HitInfo traceGrid(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
 }
 
 // Inline boolean occlusion loop (no HitInfo copy, same 2-level leap).
-bool isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
+// Returns 1.0 occluded, 0.0 clear, -1.0 when the step budget was exhausted
+// before reaching the light. Callers fall back to the full budget on -1.0
+// instead of treating exhaustion as a clear ray (which leaked light through
+// walls for distant point lights).
+float isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
   vec3 cellSize = vec3(cellSizeF());
   vec3 invD = vec3(invAxis(rd.x), invAxis(rd.y), invAxis(rd.z));
 
@@ -291,10 +296,10 @@ bool isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
   vec3 tmx = max(t0, t1);
   float tEnter = max(max(tmn.x, tmn.y), tmn.z);
   float tExit = min(min(tmx.x, tmx.y), tmx.z);
-  if (tExit < max(tEnter, 0.0)) return false;
+  if (tExit < max(tEnter, 0.0)) return 0.0;
 
   float tStart = max(tEnter, 0.0);
-  if (tStart > maxDist) return false;
+  if (tStart > maxDist) return 0.0;
 
   vec3 pStart = ro + rd * (tStart + 1e-4);
   ivec3 cell = clamp(ivec3(floor(pStart / cellSize)), ivec3(0), GRID_HI);
@@ -313,7 +318,7 @@ bool isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
     if (i >= stepLimit) break;
     if (any(lessThan(cell, ivec3(0))) || any(greaterThan(cell, GRID_HI))) break;
 
-    if (texelFetch(uVoxelGrid, cell, 0).r != 0u) return true;
+    if (texelFetch(uVoxelGrid, cell, 0).r != 0u) return 1.0;
 
     ivec3 occCell = cell >> 2;
     if (texelFetch(uOccupancyGrid, occCell, 0).r == 0u) {
@@ -375,7 +380,7 @@ bool isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
 
     if (t > tExit || t > maxDist) break;
   }
-  return false;
+  return -1.0; // budget exhausted: caller retries at full budget
 }
 
 // ---------------------------------------------------------------------------
@@ -525,7 +530,6 @@ vec3 skyColor(vec3 dir, bool withSun) {
 
   vec3 sky = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), 0.55));
   vec3 col = mix(ground, sky, smoothstep(-0.10, 0.04, y));
-
   float sd = max(dot(d, sunDir), 0.0);
   col += vec3(1.0, 0.58, 0.28) * pow(sd, 6.0) * 0.22;  // wide warm glow
   col += vec3(1.0, 0.78, 0.48) * pow(sd, 48.0) * 0.45; // inner halo
@@ -604,7 +608,7 @@ vec3 evalDirectLight(vec3 p, vec3 n, int sunSteps) {
   vec3 L = sampleSunDir();
   float ndl = dot(n, L);
   if (ndl > 0.0) {
-    if (!isOccluded(p + n * eps, L, 1e9, sunSteps)) {
+    if (isOccluded(p + n * eps, L, 1e9, sunSteps) < 0.5) {
       result += vec3(1.0, 0.94, 0.82) * uSunIntensity * INV_PI * ndl;
     }
   }
@@ -622,9 +626,16 @@ vec3 evalDirectLight(vec3 p, vec3 n, int sunSteps) {
         if (atten * dndl > 0.004) {
           float maxDist = dist - eps * 2.0;
           if (maxDist > 0.0) {
+            // Cap 160 (was 96), matching the full grid diagonal budget.
             int shadowSteps = int(dist / cellSizeF() * 1.5) + 8;
-            shadowSteps = shadowSteps > BOUNCE_STEPS ? BOUNCE_STEPS : shadowSteps;
-            if (!isOccluded(p + n * eps, dl, maxDist, shadowSteps)) {
+            shadowSteps = shadowSteps > SHADOW_STEPS ? SHADOW_STEPS : shadowSteps;
+            float occ = isOccluded(p + n * eps, dl, maxDist, shadowSteps);
+            if (occ < 0.0) {
+              // Budget exhausted without resolution: retry at full budget
+              // rather than falsely reporting clear (light leak behind walls).
+              occ = isOccluded(p + n * eps, dl, maxDist, SHADOW_STEPS);
+            }
+            if (occ < 0.5) {
               result += uDynamicLightColor * atten * INV_PI * dndl;
             }
           }
@@ -651,7 +662,11 @@ vec3 evalMetalDynamicGlint(vec3 p, vec3 n, vec3 viewDir) {
       float glint = pow(sd, 48.0);
       if (glint > 0.001) {
         float maxDist = dist - eps * 2.0;
-        if (maxDist > 0.0 && !isOccluded(p + n * eps, dl, maxDist, BOUNCE_STEPS)) {
+        float occ = isOccluded(p + n * eps, dl, maxDist, SHADOW_STEPS);
+        if (occ < 0.0) {
+          occ = isOccluded(p + n * eps, dl, maxDist, SHADOW_STEPS);
+        }
+        if (maxDist > 0.0 && occ < 0.5) {
           float atten = 1.0 / (0.5 + d2 * 0.12);
           result += uDynamicLightColor * atten * glint * 0.6;
         }
@@ -850,7 +865,6 @@ void main() {
       vec3 albedo = matAlbedo(mat);
       bool metal = isMetal(mat);
       bool useCache = uUseWorldCache == 1;
-
       vec3 cellSize = vec3(cellSizeF());
       albedo = applyPrimaryTexture(albedo, mat, p, n, cellSize.x);
       vec3 localFrac = clamp(p / cellSize - vec3(hit.cell), 0.0, 1.0);
