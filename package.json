@@ -1,0 +1,10 @@
+{
+  "name": "pseudo-pt-3d",
+  "version": "1.0.0",
+  "private": true,
+  "description": "WebGL2 pseudo path tracing voxel renderer. No build step, no dependencies.",
+  "scripts": {
+    "start": "python -m http.server 8080",
+    "serve": "npx --yes serve -l 8080 ."
+  }
+}
