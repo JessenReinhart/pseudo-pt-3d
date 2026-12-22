@@ -1539,8 +1539,16 @@ export class PseudoPathTracerEngine {
     }
 
     // First-person weapon overlay, drawn on top of the composited frame.
+    // Pass the live camera FOV + drawing-buffer aspect so the viewmodel uses
+    // the same projection as the corridor camera (no FOV/aspect mismatch).
     if (this.viewmodel && this.viewmodelState && this.viewmodelState.weaponId) {
       const vs = this.viewmodelState;
+      const vmCam = this.camera || {};
+      const camFovDeg = vmCam.fov && Number.isFinite(vmCam.fov)
+        ? vmCam.fov * 180 / Math.PI : undefined;
+      const vmAspect = (this.canvas && this.canvas.width && this.canvas.height)
+        ? this.canvas.width / this.canvas.height
+        : (Number.isFinite(vmCam.aspect) && vmCam.aspect > 0 ? vmCam.aspect : undefined);
       try {
         this.viewmodel.render(vs.weaponId, {
           time,
@@ -1552,6 +1560,8 @@ export class PseudoPathTracerEngine {
           flashIntensity: vs.flashIntensity || 0,
           flashColor: vs.flashColor || [1.0, 0.55, 0.2],
           exposure: cfg.exposure || 1,
+          fov: camFovDeg,
+          aspect: vmAspect,
         });
       } catch (err) {
         console.warn('[pseudo-pt] viewmodel render failed:', err);

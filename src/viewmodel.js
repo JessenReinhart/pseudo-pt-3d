@@ -31,17 +31,18 @@
 import { createFallbackWeaponMesh, loadGoldSrcMDL } from './mdl_loader.js';
 
 const DEG = Math.PI / 180;
-const VIEW_FOV = 65;
+const VIEW_FOV = 60;
 const VIEW_NEAR = 0.03;
 const VIEW_FAR = 100;
-const TARGET_LENGTH = 1.45;
-// Classic FPS (CS-style) framing: the weapon body sits in the bottom-right
-// quadrant with its lower half cropped by the screen edge, and the muzzle
-// reaches toward screen centre. View space is +Y up, -Z forward; with
-// VIEW_FOV = 65 the visible half-height at z = -0.55 is ~0.35, so y = -0.30
-// puts the body centre ~86% down the screen while the muzzle end (z = -1.275,
-// half-height ~0.81) still projects only ~37% down and slightly right of centre.
-const BASE_POSITION = [0.26, -0.3, -0.55];
+const TARGET_LENGTH = 1.35;
+// Aim yaw: toe the barrel slightly inward so the muzzle converges toward
+// the crosshair while the receiver stays low-right (classic FPS look).
+const AIM_YAW = 7 * Math.PI / 180;
+// Classic FPS (CS-style) framing, verified numerically: the AK47 idle pose
+// bbox (seq bounds) projects at FOV 60 / 16:9 to receiver NDC (0.44, -0.56)
+// and muzzle NDC (0.20, -0.30) - receiver cropped low-right, muzzle rising
+// toward screen centre. z = -0.80 keeps the stock behind the near plane.
+const BASE_POSITION = [0.34, -0.44, -0.80];
 const RELOAD_DURATION = 2.4;
 const DRAW_DURATION = 0.45;
 const FIRE_FLASH_DURATION = 0.16;
@@ -945,7 +946,9 @@ export class ViewmodelRenderer {
       // GoldSrc posed idle weapons point along +X (barrel) with +Z up;
       // the skinned shader swaps to (x, z, y), so RotY(+PI/2) sends the
       // barrel down -Z (forward) while preserving screen-right and up.
-      mat4RotY(this._tmpB, Math.PI / 2);
+      // AIM_YAW toes the barrel slightly inward so the muzzle converges
+      // toward the crosshair (FPS aim), verified against AK47 bone NDCs.
+      mat4RotY(this._tmpB, Math.PI / 2 + AIM_YAW);
       mat4Multiply(mv, mv, this._tmpB);
     }
     mat4Translation(this._tmpB, -entry.center[0], -entry.center[1], -entry.center[2]);
