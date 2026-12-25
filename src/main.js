@@ -597,6 +597,10 @@ async function runHarnessBoot(canvas, params) {
   } catch (_) { /* optional engine internals */ }
   // Keep the render loop paused until the capture controller explicitly
   // advances it. This prevents load/RAF timing from shifting shader frame RNG.
+  // The game-mode HUD (panel, telemetry, hotbar, hints) is not wired in harness
+  // mode; hide it so only the canvas is visible.
+  const gameHud = document.getElementById('hud');
+  if (gameHud) { gameHud.hidden = true; gameHud.style.display = 'none'; }
   setLoading(100, 'Ready');
   hideLoading(false);
 

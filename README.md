@@ -263,6 +263,14 @@ http://localhost:8080/test/harness.html?scene=cornell&frames=16&seed=1
 
 Supported scenes: `cornell`, `window`, `emissive`, `thinwall`, and `dynlight`. The wrapper embeds the real renderer in `iframe#app-frame`; the app frame publishes `window.__PSEUDO_PT_HARNESS__` once the renderer and capture loop are ready. See `test/harness.html` for the API contract and URL overrides.
 
+**Capture vs. preview.** The plain route renders nothing on its own: the render loop stays paused until a capture controller (`tools/capture-baseline.mjs`) calls `renderFrames()`, which keeps captures deterministic. To look at the renderer in a browser, opt into preview mode:
+
+```text
+http://localhost:8080/test/harness.html?preview=1&scene=cornell&frames=16
+```
+
+With `preview=1` the wrapper steps `renderFrames()` once after the harness is ready (`frames` default 8, clamped to 1..256; all scene and render parameters are forwarded as usual). A `#harness-status` badge reports `loading`, `ready`, `rendering`, `complete` or `error` (also in `data-state`) so visual QA can wait for completion. Run `node tools/test-harness-preview.mjs` against a running server to check this automatically.
+
 CPU-only reference tests and measurements:
 
 ```sh
