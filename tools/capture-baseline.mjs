@@ -18,6 +18,28 @@
 //   node tools/capture-baseline.mjs --base-url http://127.0.0.1:8080 --tier swiftshader --repeat
 //   # Single scene, higher fidelity:
 //   node tools/capture-baseline.mjs --scenes emissive --frames 32 --max-cache-samples 16 --render-scale 0.5
+//   # Public homepage preset (all five scenes, seven debug views):
+//   node tools/capture-baseline.mjs --scenes all --frames 64 --render-scale 0.6 --max-cache-samples 8 \
+//     --gi-bounces 2 --denoise-passes 2 --temporal true --use-world-cache false --views 0,1,2,3,4,5,6 \
+//     --output docs/baseline/phase0-homepage
+//   # High-quality Window capture:
+//   node tools/capture-baseline.mjs --scenes window --frames 128 --render-scale 1.0 --gi-bounces 2 \
+//     --denoise-passes 2 --temporal true --use-world-cache false --views 0,1,2,3,4,5,6 \
+//     --output docs/baseline/phase0-homepage-hq
+//
+// Renderer overrides (--gi-bounces, --denoise-passes, --temporal,
+// --use-world-cache, --world-cache-strength, --exposure) are sent on the
+// harness URL only when supplied, so a run without them keeps the per-scene
+// defaults. Bounds mirror HARNESS_QUERY_SCHEMA in src/main.js (read-only
+// reference): giBounces 1..3, denoisePasses 0..3, worldCacheStrength 0..4
+// (this tool narrows it to 0..1), exposure 0.01..16. The engine stores the
+// applied values under its own key names (bounces, enableTemporal, scale),
+// which manifest.actualConfig reports verbatim.
+//
+// Determinism: the harness render loop is paused and advanced with
+// renderFrames(N), so each debug view is captured after a fresh
+// resetAccumulation() plus exactly N frames. `seed` is parsed by the harness
+// but never applied (seedApplied=false); changing it does not change pixels.
 //
 // NOTE on tiers:
 //   --tier native MUST be run on an actual GPU host. The script never claims a
@@ -49,8 +71,15 @@ const KNOWN_SCENES = Object.freeze(['cornell', 'window', 'emissive', 'thinwall',
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8080';
 const DEFAULT_TIMEOUT_MS = 60000;
 const VIEWPORT = Object.freeze({ width: 640, height: 400 });
+// Bounds mirror HARNESS_QUERY_SCHEMA in src/main.js (kept in sync by hand).
+const OVERRIDE_BOUNDS = Object.freeze({
+  giBounces: { min: 1, max: 3, integer: true },
+  denoisePasses: { min: 0, max: 3, integer: true },
+  worldCacheStrength: { min: 0, max: 1, integer: false },
+  exposure: { min: 0.01, max: 16, integer: false },
+});
 const SEED_NOTE =
-  'requested seed recorded only; actual GPU shader RNG remains frame-index-derived if harness does not implement a seed';
+  'seed is parsed and recorded only; the harness reports seedApplied=false and shader RNG is frame-index + pixel derived, so different seed values do not change output';
 
 function printHelp() {
   const lines = [
@@ -67,8 +96,14 @@ function printHelp() {
     '  --frames N                 settle frames per scene before capture (default 16)',
     '  --max-cache-samples N      cache samples cap for the run (default 8, safe quick baseline)',
     '  --render-scale N           override render scale 0.35..1.0 (default: scene config; 0.35 hint when unset)',
+    '  --gi-bounces N             override GI bounces 1..3 (schema bound; default: scene config)',
+    '  --denoise-passes N         override a-trous denoise passes 0..3 (default: scene config)',
+    '  --temporal true|false      override temporal reprojection (default: scene config)',
+    '  --use-world-cache true|false  override world cache (default: scene config)',
+    '  --world-cache-strength N   override cache strength 0..1 (default: scene config)',
+    '  --exposure N               override exposure 0.01..16 (schema bound; default: scene config)',
     '  --output DIR               output dir (default docs/baseline/<tier>)',
-    '  --seed N                   requested seed, recorded only (default 1)',
+    '  --seed N                   seed, recorded only and never applied (default 1)',
     '  --repeat                   re-capture first scene first view and compare PNG SHA-256',
     `  --timeout-ms N             per-scene timeout ms (default ${DEFAULT_TIMEOUT_MS})`,
     '  --help, -h                 print this help',
@@ -76,6 +111,10 @@ function printHelp() {
     'Examples:',
     '  node tools/capture-baseline.mjs --repeat',
     '  node tools/capture-baseline.mjs --scenes cornell,thinwall --frames 24',
+    '  # Exact public homepage preset, all five scenes:',
+    '  node tools/capture-baseline.mjs --scenes all --frames 64 --render-scale 0.6 --gi-bounces 2 --denoise-passes 2 --temporal true --use-world-cache false --views 0,1,2,3,4,5,6 --output docs/baseline/phase0-homepage',
+    '  # High-quality Window capture:',
+    '  node tools/capture-baseline.mjs --scenes window --frames 128 --render-scale 1.0 --gi-bounces 2 --denoise-passes 2 --temporal true --use-world-cache false --views 0,1,2,3,4,5,6 --output docs/baseline/phase0-homepage-hq',
   ];
   console.log(lines.join('\n'));
 }
@@ -94,6 +133,12 @@ function parseArgs(argv) {
     frames: '16',
     maxCacheSamples: '8',
     renderScale: null,
+    giBounces: null,
+    denoisePasses: null,
+    temporal: null,
+    useWorldCache: null,
+    worldCacheStrength: null,
+    exposure: null,
     output: null,
     seed: '1',
     repeat: false,
@@ -116,6 +161,12 @@ function parseArgs(argv) {
     else if (a === '--frames') o.frames = need(a);
     else if (a === '--max-cache-samples') o.maxCacheSamples = need(a);
     else if (a === '--render-scale') o.renderScale = need(a);
+    else if (a === '--gi-bounces') o.giBounces = need(a);
+    else if (a === '--denoise-passes') o.denoisePasses = need(a);
+    else if (a === '--temporal') o.temporal = need(a);
+    else if (a === '--use-world-cache') o.useWorldCache = need(a);
+    else if (a === '--world-cache-strength') o.worldCacheStrength = need(a);
+    else if (a === '--exposure') o.exposure = need(a);
     else if (a === '--output') o.output = need(a);
     else if (a === '--seed') o.seed = need(a);
     else if (a === '--timeout-ms') o.timeoutMs = need(a);
@@ -150,6 +201,59 @@ function parsePositiveInt(raw, name) {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) fail(`${name} must be a positive integer (got "${raw}")`);
   return n;
+}
+
+function parseBoolean(raw, name) {
+  const v = String(raw).trim().toLowerCase();
+  if (v === 'true' || v === '1') return true;
+  if (v === 'false' || v === '0') return false;
+  fail(`${name} must be true|false (got "${raw}")`);
+}
+
+function parseBounded(raw, name, key) {
+  const spec = OVERRIDE_BOUNDS[key];
+  const n = Number(raw);
+  if (!Number.isFinite(n)) fail(`${name} must be a number (got "${raw}")`);
+  if (spec.integer && !Number.isInteger(n)) fail(`${name} must be an integer (got "${raw}")`);
+  if (n < spec.min || n > spec.max) fail(`${name} must be in ${spec.min}..${spec.max} (got "${raw}")`);
+  return n;
+}
+
+// Overrides object for the harness URL; only user-supplied values are present.
+function buildOverrides(o) {
+  const out = {};
+  if (o.giBounces !== null) out.giBounces = parseBounded(o.giBounces, '--gi-bounces', 'giBounces');
+  if (o.denoisePasses !== null) out.denoisePasses = parseBounded(o.denoisePasses, '--denoise-passes', 'denoisePasses');
+  if (o.temporal !== null) out.temporalReprojection = parseBoolean(o.temporal, '--temporal');
+  if (o.useWorldCache !== null) out.useWorldCache = parseBoolean(o.useWorldCache, '--use-world-cache');
+  if (o.worldCacheStrength !== null) out.worldCacheStrength = parseBounded(o.worldCacheStrength, '--world-cache-strength', 'worldCacheStrength');
+  if (o.exposure !== null) out.exposure = parseBounded(o.exposure, '--exposure', 'exposure');
+  return out;
+}
+
+// Compare requested overrides with the engine config after scene setup.
+// Engine key names differ from URL keys (bounces, enableTemporal).
+const OVERRIDE_TO_ENGINE_KEY = Object.freeze({
+  renderScale: 'scale',
+  giBounces: 'bounces',
+  denoisePasses: 'denoisePasses',
+  temporalReprojection: 'enableTemporal',
+  useWorldCache: 'useWorldCache',
+  worldCacheStrength: 'worldCacheStrength',
+  exposure: 'exposure',
+  maxCacheSamples: 'maxCacheSamples',
+});
+
+function verifyOverrides(overrides, actualConfig) {
+  const mismatches = [];
+  const applied = {};
+  for (const [k, requested] of Object.entries(overrides)) {
+    const engineKey = OVERRIDE_TO_ENGINE_KEY[k] || k;
+    const actual = actualConfig ? actualConfig[engineKey] : undefined;
+    applied[k] = { requested, engineKey, actual: actual === undefined ? null : actual };
+    if (actual === undefined || actual !== requested) mismatches.push(`${k}: requested ${requested}, actual ${actual}`);
+  }
+  return { ok: mismatches.length === 0, mismatches, applied };
 }
 
 function sleep(ms) {
@@ -209,10 +313,32 @@ function buildHarnessUrl(baseUrl, scene, opts) {
   const q = new URLSearchParams();
   q.set('scene', scene);
   if (opts.renderScale !== null) q.set('renderScale', String(opts.renderScale));
+  for (const [k, v] of Object.entries(opts.overrides)) {
+    q.set(k, typeof v === 'boolean' ? String(v) : String(v));
+  }
   q.set('maxCacheSamples', String(opts.maxCacheSamples));
   q.set('seed', String(opts.seed));
   q.set('frames', String(opts.frames));
   return `${clean}/test/harness.html?${q.toString()}`;
+}
+
+async function readCaptureConfig(frame, viewport) {
+  return frame.evaluate((vp) => {
+    const h = window.__PSEUDO_PT_HARNESS__;
+    const stats = h.getStats();
+    const canvas = document.querySelector('#gl-canvas') || document.querySelector('canvas');
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    return {
+      viewport: { width: vp.width, height: vp.height },
+      canvasWidth: canvas ? canvas.width : null,
+      canvasHeight: canvas ? canvas.height : null,
+      renderWidth: num(stats.renderWidth),
+      renderHeight: num(stats.renderHeight),
+      frameIndex: num(h.frameIndex),
+      accumulationFrames: num(stats.accumulationFrames),
+      debugMode: h && typeof h.getConfig === 'function' ? num(h.getConfig().debugMode) : null,
+    };
+  }, viewport);
 }
 
 // Prefer the app iframe (URL contains harness=1); fall back to any frame that
@@ -420,6 +546,22 @@ async function captureScene(browser, scene, cfg) {
   const rendererString = renderer.unmaskedRenderer || renderer.rendererString || '';
   const isSwiftShader = /swiftshader/i.test(rendererString);
 
+  // Confirm every explicitly requested renderer setting (including the
+  // always-sent cache sample cap and optional render scale) is reflected in
+  // the effective engine config before any pixels are captured.
+  const requestedOverrides = {
+    ...cfg.overrides,
+    maxCacheSamples: cfg.maxCacheSamples,
+  };
+  if (cfg.renderScale !== null) requestedOverrides.renderScale = cfg.renderScale;
+  const overrideCheck = verifyOverrides(requestedOverrides, sceneConfig);
+  if (!overrideCheck.ok) {
+    await page.close().catch(() => {});
+    throw new Error(
+      `scene "${scene}" did not apply requested overrides: ${overrideCheck.mismatches.join('; ')}`,
+    );
+  }
+
   const { startStats, endStats, startFrame, timedOut } = await waitForSettle(appFrame, cfg.frames, cfg.timeoutMs);
   await harnessCall(appFrame, `(() => { const h = window.__PSEUDO_PT_HARNESS__; if (typeof h.pause === 'function') h.pause(); return true; })()`);
   const endFrame = firstFiniteNumber(endStats.frameIndex) ?? startFrame;
@@ -428,6 +570,7 @@ async function captureScene(browser, scene, cfg) {
   for (const mode of cfg.views) {
     await settleView(appFrame, page, mode, cfg.frames);
     const stats = await getHarnessStats(appFrame);
+    const captureConfig = await readCaptureConfig(appFrame, VIEWPORT);
     const pngName = `${scene}-view${mode}.png`;
     const pngPath = path.join(cfg.outputDir, pngName);
     try {
@@ -454,6 +597,7 @@ async function captureScene(browser, scene, cfg) {
       png: pngName,
       sha256: digest,
       bytes: buf.length,
+      captureConfig,
       stats: {
         frameIndex: firstFiniteNumber(stats.frameIndex),
         accumulationFrames: firstFiniteNumber(stats.accumulationFrames),
@@ -498,24 +642,42 @@ async function captureScene(browser, scene, cfg) {
       frames: cfg.frames,
       maxCacheSamples: cfg.maxCacheSamples,
       renderScaleRequested: cfg.renderScale,
+      // Every applied renderer override, exactly as sent on the harness URL.
+      overrides: { ...cfg.overrides },
       seed: cfg.seed,
       repeat: cfg.repeat,
       timeoutMs: cfg.timeoutMs,
     },
-    seed: { requested: cfg.seed, note: SEED_NOTE },
+    seed: { requested: cfg.seed, applied: false, note: SEED_NOTE },
     browser: { name: 'chromium', version: cfg.browserVersion },
     viewport: { ...VIEWPORT },
+    // Viewport (640x400) is the CSS size of the captured element. The PNG is
+    // not the internal render resolution: the engine renders at
+    // renderWidth x renderHeight (viewport * scale, rounded) and the browser
+    // upscales it to the canvas backing store.
+    capture: {
+      viewport: { ...VIEWPORT },
+      canvasWidth: views.length ? views[0].captureConfig.canvasWidth : null,
+      canvasHeight: views.length ? views[0].captureConfig.canvasHeight : null,
+      renderWidth: internalWidth,
+      renderHeight: internalHeight,
+      framesPerView: cfg.frames,
+      resetAccumulationBeforeEachView: true,
+    },
     internalResolution: { width: internalWidth, height: internalHeight },
     renderer: {
       unmasked: renderer.unmaskedRenderer,
       vendor: renderer.vendor || null,
       fallback: renderer.rendererString || null,
+      string: rendererString,
       isSwiftShader,
       // Never claim a real GPU from the flag: report what the browser reports.
       tierClaimMismatch: cfg.tier === 'native' && isSwiftShader,
     },
     sceneConfig,
     actualConfig: sceneConfig,
+    overrideCheck: overrideCheck.applied,
+    configErrors: overrideCheck.ok ? [] : overrideCheck.mismatches,
     convergence: {
       framesRequested: cfg.frames,
       startFrame,
@@ -562,6 +724,7 @@ async function main() {
   const maxCacheSamples = parsePositiveInt(raw.maxCacheSamples, '--max-cache-samples');
   const seed = parsePositiveInt(raw.seed, '--seed');
   const timeoutMs = parsePositiveInt(raw.timeoutMs, '--timeout-ms');
+  const overrides = buildOverrides(raw);
   let renderScale = null;
   if (raw.renderScale !== null) {
     const n = Number(raw.renderScale);
@@ -579,7 +742,7 @@ async function main() {
 
   const cfg = {
     baseUrl, tier, scenes, views, frames, maxCacheSamples,
-    renderScale, seed, repeat: raw.repeat, timeoutMs, outputDir,
+    renderScale, overrides, seed, repeat: raw.repeat, timeoutMs, outputDir,
     browserVersion: 'unknown',
   };
 
@@ -610,6 +773,8 @@ async function main() {
     cfg.browserVersion = await browser.version();
   } catch { /* keep unknown */ }
   console.log(`[baseline] tier=${tier} scenes=${scenes.join(',')} views=${views.join(',')} frames=${frames} out=${outputDir}`);
+  const overrideKeys = Object.keys(overrides);
+  console.log(`[baseline] overrides=${overrideKeys.length ? JSON.stringify(overrides) : 'none (scene defaults)'}`);
 
   let failed = false;
   for (let i = 0; i < scenes.length; i++) {
