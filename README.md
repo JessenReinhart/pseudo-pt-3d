@@ -286,3 +286,15 @@ The CPU reference is a direct/emissive first-bounce approximation, not path-trac
 - **Black screen or frozen frame**: open DevTools. Engine warnings are logged with the `[pseudo-pt]` prefix and fatal init errors appear in the page error banner.
 - **Low frame rate**: lower `Render Scale`, set `GI Bounces` to 1, reduce À-trous passes, or switch to debug view 1 to isolate denoiser cost.
 - **Stale GI after a sun change**: sun updates are debounced about 150 ms, so the rebake starts shortly after the drag settles.
+
+## Deploy to Vercel
+
+This repository is a static browser app: there is no build step or server-side runtime. Import `JessenReinhart/pseudo-pt-3d` into Vercel and use these project settings:
+
+- Framework Preset: **Other**
+- Root Directory: `.`
+- Build Command: leave empty
+- Output Directory: `.`
+- Install Command: leave empty
+
+Vercel serves `index.html` at `/` and the deterministic renderer harness at `/test/harness.html`. The app loads its ES modules, GLSL shaders, textures, models, and audio directly from the repository paths. `vercel.json` adds basic response security headers; it does not change the renderer or require a build. Every push to the connected production branch can trigger a new deployment, while other branches receive preview deployments.
