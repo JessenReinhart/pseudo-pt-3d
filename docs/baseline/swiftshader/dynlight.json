@@ -1,0 +1,236 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-25T12:15:54.463Z",
+  "tier": "swiftshader",
+  "baseUrl": "http://127.0.0.1:8080",
+  "scene": "dynlight",
+  "inputs": {
+    "tier": "swiftshader",
+    "scenes": [
+      "cornell",
+      "window",
+      "emissive",
+      "thinwall",
+      "dynlight"
+    ],
+    "views": [
+      0,
+      2,
+      7
+    ],
+    "frames": 16,
+    "maxCacheSamples": 8,
+    "renderScaleRequested": 0.35,
+    "seed": 1,
+    "repeat": false,
+    "timeoutMs": 60000
+  },
+  "seed": {
+    "requested": 1,
+    "note": "requested seed recorded only; actual GPU shader RNG remains frame-index-derived if harness does not implement a seed"
+  },
+  "browser": {
+    "name": "chromium",
+    "version": "161.0.8219.4"
+  },
+  "viewport": {
+    "width": 640,
+    "height": 400
+  },
+  "internalResolution": {
+    "width": 224,
+    "height": 140
+  },
+  "renderer": {
+    "unmasked": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+    "vendor": "Google Inc. (Google)",
+    "fallback": "WebKit WebGL",
+    "isSwiftShader": true,
+    "tierClaimMismatch": false
+  },
+  "sceneConfig": {
+    "scale": 0.35,
+    "bounces": 2,
+    "denoisePasses": 2,
+    "enableTemporal": true,
+    "dynamicLight": true,
+    "sunElevation": 0.7853981633974483,
+    "sunAzimuth": 0.6108652381980153,
+    "sunIntensity": 0,
+    "exposure": 1,
+    "debugMode": 0,
+    "splitX": 0.5,
+    "useWorldCache": true,
+    "worldCacheStrength": 1,
+    "maxCacheSamples": 8,
+    "adaptiveScale": false
+  },
+  "actualConfig": {
+    "scale": 0.35,
+    "bounces": 2,
+    "denoisePasses": 2,
+    "enableTemporal": true,
+    "dynamicLight": true,
+    "sunElevation": 0.7853981633974483,
+    "sunAzimuth": 0.6108652381980153,
+    "sunIntensity": 0,
+    "exposure": 1,
+    "debugMode": 0,
+    "splitX": 0.5,
+    "useWorldCache": true,
+    "worldCacheStrength": 1,
+    "maxCacheSamples": 8,
+    "adaptiveScale": false
+  },
+  "convergence": {
+    "framesRequested": 16,
+    "startFrame": 0,
+    "endFrame": 8,
+    "cacheSamples": 8,
+    "cacheProgress": 1,
+    "cacheFrozen": true,
+    "timedOutWaiting": false
+  },
+  "diagnosticsAttempt": "setDiagnostics",
+  "diagnostics": {
+    "available": true,
+    "enabled": true,
+    "timerQuery": true,
+    "mode": "gpu",
+    "measuredFrames": 56,
+    "pendingQueries": 0,
+    "cacheUpdatePasses": 8,
+    "cacheUpdateFrames": 8,
+    "passes": [
+      {
+        "name": "cacheUpdate",
+        "source": "gpu",
+        "gpuMs": 4.2492,
+        "cpuSubmitMs": 0.10000000149011612,
+        "synchronizedWallMs": -1,
+        "gpuFrame": 24,
+        "cpuFrame": 7,
+        "wallFrame": -1
+      },
+      {
+        "name": "pathtrace",
+        "source": "gpu",
+        "gpuMs": 89.419,
+        "cpuSubmitMs": 0,
+        "synchronizedWallMs": -1,
+        "gpuFrame": 56,
+        "cpuFrame": 55,
+        "wallFrame": -1
+      },
+      {
+        "name": "temporal",
+        "source": "gpu",
+        "gpuMs": 3.4242,
+        "cpuSubmitMs": 0,
+        "synchronizedWallMs": -1,
+        "gpuFrame": 56,
+        "cpuFrame": 55,
+        "wallFrame": -1
+      },
+      {
+        "name": "atrous[0]",
+        "source": "gpu",
+        "gpuMs": 4.9597,
+        "cpuSubmitMs": 0,
+        "synchronizedWallMs": -1,
+        "gpuFrame": 56,
+        "cpuFrame": 55,
+        "wallFrame": -1
+      },
+      {
+        "name": "atrous[1]",
+        "source": "gpu",
+        "gpuMs": 4.3991,
+        "cpuSubmitMs": 0,
+        "synchronizedWallMs": -1,
+        "gpuFrame": 56,
+        "cpuFrame": 55,
+        "wallFrame": -1
+      },
+      {
+        "name": "atrous[2]",
+        "source": "none",
+        "gpuMs": -1,
+        "cpuSubmitMs": -1,
+        "synchronizedWallMs": -1,
+        "gpuFrame": -1,
+        "cpuFrame": -1,
+        "wallFrame": -1
+      },
+      {
+        "name": "composite",
+        "source": "gpu",
+        "gpuMs": 26.0305,
+        "cpuSubmitMs": 0,
+        "synchronizedWallMs": -1,
+        "gpuFrame": 56,
+        "cpuFrame": 55,
+        "wallFrame": -1
+      },
+      {
+        "name": "viewmodel",
+        "source": "none",
+        "gpuMs": -1,
+        "cpuSubmitMs": -1,
+        "synchronizedWallMs": -1,
+        "gpuFrame": -1,
+        "cpuFrame": -1,
+        "wallFrame": -1
+      }
+    ]
+  },
+  "views": [
+    {
+      "mode": 0,
+      "png": "dynlight-view0.png",
+      "sha256": "d5e9be018cb4083b7614f2cc06ed78d7ee3db77dd97dc1fec68ba3840bb5c2a2",
+      "bytes": 78802,
+      "stats": {
+        "frameIndex": 24,
+        "accumulationFrames": 16,
+        "cacheSamples": 8,
+        "cacheProgress": 1,
+        "cacheFrozen": true,
+        "renderWidth": 224,
+        "renderHeight": 140
+      }
+    },
+    {
+      "mode": 2,
+      "png": "dynlight-view2.png",
+      "sha256": "311187f126fbd4b1c1b4c008edcf3b24c3b767b9ad4610d7d480affffd5b386b",
+      "bytes": 95882,
+      "stats": {
+        "frameIndex": 40,
+        "accumulationFrames": 16,
+        "cacheSamples": 8,
+        "cacheProgress": 1,
+        "cacheFrozen": true,
+        "renderWidth": 224,
+        "renderHeight": 140
+      }
+    },
+    {
+      "mode": 7,
+      "png": "dynlight-view7.png",
+      "sha256": "cf4367de6127ff8b42cc2199f1768172f8f82c63f464723174aa4885a0088c33",
+      "bytes": 21871,
+      "stats": {
+        "frameIndex": 56,
+        "accumulationFrames": 16,
+        "cacheSamples": 8,
+        "cacheProgress": 1,
+        "cacheFrozen": true,
+        "renderWidth": 224,
+        "renderHeight": 140
+      }
+    }
+  ],
+  "pageErrors": [],
+  "consoleErrors": []
+}

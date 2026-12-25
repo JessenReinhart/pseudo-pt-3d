@@ -2,10 +2,12 @@
   "name": "pseudo-pt-3d",
   "version": "1.0.0",
   "private": true,
-  "description": "WebGL2 pseudo path tracing voxel renderer. No build step, no dependencies.",
+  "description": "WebGL2 voxel path-tracing renderer; Playwright is used only for research capture tooling.",
   "scripts": {
     "start": "python -m http.server 8080",
-    "serve": "npx --yes serve -l 8080 ."
+    "serve": "npx --yes serve -l 8080 .",
+    "test:reference": "node tools/test-reference-gi.mjs",
+    "reference:gi": "node tools/reference-gi.mjs"
   },
   "dependencies": {
     "playwright": "^1.66.1"

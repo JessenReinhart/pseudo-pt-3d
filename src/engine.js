@@ -64,6 +64,25 @@ const TEMPORAL_ALPHA_ON_MOVE = 0.12;
 const STAMP_NONE_SUN = [2.0, 0.0, 0.0];
 const ATROUS_PHIS = { color: 0.45, normal: 32.0, depth: 1.0 };
 
+// Phase-0 render diagnostics pass table. Indices are stable; records are
+// allocated once and reused so the hot path allocates nothing.
+const DIAG_PASS_CACHE = 0;
+const DIAG_PASS_PATHTRACE = 1;
+const DIAG_PASS_TEMPORAL = 2;
+const DIAG_PASS_ATROUS0 = 3;
+const DIAG_PASS_ATROUS1 = 4;
+const DIAG_PASS_ATROUS2 = 5;
+const DIAG_PASS_COMPOSITE = 6;
+const DIAG_PASS_VIEWMODEL = 7;
+const DIAG_PASS_NAMES = [
+  'cacheUpdate', 'pathtrace', 'temporal',
+  'atrous[0]', 'atrous[1]', 'atrous[2]',
+  'composite', 'viewmodel',
+];
+// Upper bound on outstanding timer queries; older measurements beyond this
+// are dropped rather than blocking on the GPU.
+const DIAG_MAX_PENDING = 32;
+
 function clamp(v, lo, hi) {
   return Math.min(hi, Math.max(lo, v));
 }
@@ -221,6 +240,47 @@ export class PseudoPathTracerEngine {
     this._hdrFormat = null;
     this._adaptiveLastChange = 0;
     this._adaptiveUserScale = null;
+
+    // Opt-in Phase-0 render diagnostics. Disabled by default; while disabled
+    // render() executes the exact same GL calls as before.
+    this._diag = { enabled: false, gpuTimers: true, syncGpu: false };
+    this._diagTimerExt = null;
+    this._diagQueryPool = [];
+    this._diagSlots = [];
+    for (let i = 0; i < DIAG_MAX_PENDING; i++) {
+      this._diagSlots.push({ q: null, id: 0, active: false });
+    }
+    this._diagPendingCount = 0;
+    this._diagActive = null;
+    // Per-pass records, allocated once. gpuMs is only ever written from a
+    // completed timer query; cpuMs is submission time; wallMs is the
+    // gl.finish() synchronized time. -1 means "no measurement yet".
+    this._diagRecords = DIAG_PASS_NAMES.map((name) => ({
+      name,
+      source: 'none',
+      gpuMs: -1,
+      gpuFrame: -1,
+      cpuMs: -1,
+      cpuFrame: -1,
+      wallMs: -1,
+      wallFrame: -1,
+    }));
+    this._diagCachePasses = 0;
+    this._diagCacheFrames = 0;
+    this._diagCacheRanThisFrame = false;
+    this._diagMeasuredFrames = 0;
+    this._diagStats = {
+      enabled: false,
+      timerQuery: false,
+      mode: 'none',
+      pendingQueries: 0,
+      measuredFrames: 0,
+      cacheUpdatePasses: 0,
+      cacheUpdateFrames: 0,
+      rayTotalsAvailable: false,
+      cacheRays: null,
+      passes: this._diagRecords,
+    };
 
     // Material textures (faces 1/4/5/8). 1x1 neutral fallbacks exist
     // immediately; the real PNG/JPGs stream in asynchronously.
@@ -559,6 +619,172 @@ export class PseudoPathTracerEngine {
     await yieldFrame();
     report(100, 'Ready');
     return this;
+  }
+
+  // 'none' | 'gpu' (timer query) | 'wall' (gl.finish synchronized) | 'cpu'
+  _diagMode() {
+    const d = this._diag;
+    if (!d.enabled) return 'none';
+    if (d.gpuTimers && this._diagTimerExt) return 'gpu';
+    return d.syncGpu ? 'wall' : 'cpu';
+  }
+
+  // Opt-in Phase-0 render diagnostics.
+  //   enabled:   master switch, default false.
+  //   gpuTimers: use EXT_disjoint_timer_query_webgl2 when available.
+  //   syncGpu:   harness-only gl.finish() wall-time fallback. Never on by
+  //              default because it serializes the GPU.
+  setDiagnostics(opts = {}) {
+    const d = this._diag;
+    if (!opts || typeof opts !== 'object') return this;
+    const has = (k) => Object.prototype.hasOwnProperty.call(opts, k)
+      && opts[k] !== undefined && opts[k] !== null;
+    if (has('enabled')) d.enabled = !!opts.enabled;
+    if (has('gpuTimers')) d.gpuTimers = !!opts.gpuTimers;
+    if (has('syncGpu')) d.syncGpu = !!opts.syncGpu;
+
+    const gl = this.gl;
+    if (d.enabled && d.gpuTimers && gl && !this._diagTimerExt) {
+      try {
+        const ext = gl.getExtension('EXT_disjoint_timer_query_webgl2');
+        if (ext && ext.TIME_ELAPSED_EXT) this._diagTimerExt = ext;
+      } catch (_) { /* unsupported: CPU fallback */ }
+    }
+    if (!d.enabled) this._diagClear();
+    const ds = this._diagStats;
+    ds.enabled = d.enabled;
+    ds.timerQuery = !!this._diagTimerExt;
+    ds.mode = this._diagMode();
+    return this;
+  }
+
+  // Delete every outstanding/pooled query. Safe on a lost context.
+  _diagClear() {
+    const gl = this.gl;
+    const slots = this._diagSlots;
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      if (slot.active && slot.q && gl) {
+        try { gl.deleteQuery(slot.q); } catch (_) { /* context lost */ }
+      }
+      slot.active = false;
+      slot.q = null;
+    }
+    if (gl) {
+      for (const q of this._diagQueryPool) {
+        try { gl.deleteQuery(q); } catch (_) { /* context lost */ }
+      }
+    }
+    this._diagQueryPool.length = 0;
+    this._diagPendingCount = 0;
+    this._diagActive = null;
+  }
+
+  _diagNow() {
+    return typeof performance !== 'undefined' ? performance.now() : Date.now();
+  }
+
+  _diagAcquireSlot() {
+    const slots = this._diagSlots;
+    for (let i = 0; i < slots.length; i++) {
+      if (!slots[i].active) return slots[i];
+    }
+    return null;
+  }
+
+  _diagReleaseSlot(slot) {
+    if (!slot.active) return;
+    if (slot.q) this._diagQueryPool.push(slot.q);
+    slot.q = null;
+    slot.active = false;
+    this._diagPendingCount = Math.max(0, this._diagPendingCount - 1);
+  }
+
+  // Begin a pass measurement. Returns the start timestamp, or -1 when
+  // diagnostics are disabled (the caller then does nothing extra).
+  _diagStart(id) {
+    const d = this._diag;
+    if (!d.enabled) return -1;
+    const t0 = this._diagNow();
+    const gl = this.gl;
+    this._diagActive = null;
+    if (d.gpuTimers && this._diagTimerExt && gl) {
+      const slot = this._diagAcquireSlot();
+      if (slot) {
+        const q = this._diagQueryPool.pop() || gl.createQuery();
+        if (q) {
+          try {
+            gl.beginQuery(this._diagTimerExt.TIME_ELAPSED_EXT, q);
+            slot.q = q;
+            slot.id = id;
+            slot.active = true;
+            this._diagPendingCount += 1;
+            this._diagActive = slot;
+          } catch (_) {
+            this._diagQueryPool.push(q);
+          }
+        }
+      }
+    }
+    return t0;
+  }
+
+  _diagEnd(id, t0) {
+    if (t0 < 0) return;
+    const d = this._diag;
+    const gl = this.gl;
+    const rec = this._diagRecords[id];
+    const cpuMs = this._diagNow() - t0;
+    const slot = this._diagActive;
+    this._diagActive = null;
+    if (slot && slot.id === id) {
+      try {
+        gl.endQuery(this._diagTimerExt.TIME_ELAPSED_EXT);
+      } catch (_) {
+        this._diagReleaseSlot(slot);
+      }
+    }
+    rec.cpuMs = cpuMs;
+    rec.cpuFrame = this.frameIndex;
+    if (d.syncGpu && gl) {
+      gl.finish();
+      rec.wallMs = this._diagNow() - t0;
+      rec.wallFrame = this.frameIndex;
+      rec.source = 'wall';
+    } else {
+      rec.source = 'cpu';
+    }
+  }
+
+  // Non-blocking poll of outstanding timer queries. Results land in later
+  // frames. A disjoint GPU state discards every pending measurement.
+  _diagPoll() {
+    const d = this._diag;
+    const gl = this.gl;
+    const ext = this._diagTimerExt;
+    if (!d.enabled || !gl || !ext || this._diagPendingCount === 0) return;
+    let disjoint = false;
+    try { disjoint = !!gl.getParameter(ext.GPU_DISJOINT_EXT); } catch (_) { disjoint = false; }
+    const slots = this._diagSlots;
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      if (!slot.active) continue;
+      if (disjoint) { this._diagReleaseSlot(slot); continue; }
+      let available = false;
+      try {
+        available = !!gl.getQueryParameter(slot.q, gl.QUERY_RESULT_AVAILABLE);
+      } catch (_) { available = false; }
+      if (!available) continue;
+      let ns = 0;
+      try { ns = Number(gl.getQueryParameter(slot.q, gl.QUERY_RESULT)) || 0; } catch (_) { ns = 0; }
+      if (ns > 0) {
+        const rec = this._diagRecords[slot.id];
+        rec.gpuMs = ns / 1e6;
+        rec.gpuFrame = this.frameIndex;
+        rec.source = 'gpu';
+      }
+      this._diagReleaseSlot(slot);
+    }
   }
 
   /* ------------------------------------------------------- material textures */
@@ -1318,6 +1544,11 @@ export class PseudoPathTracerEngine {
     this._lastTime = now;
     this._updateAdaptiveScale(now);
 
+    // Opt-in diagnostics: collect completed queries; the per-frame cache-work
+    // flag resets here (frames where the cache pass did not run).
+    this._diagCacheRanThisFrame = false;
+    if (this._diag.enabled) this._diagPoll();
+
     this.syncWorldIfDirty();
     if (!this.targets) {
       const bw = this.canvas ? this.canvas.width : 1;
@@ -1385,6 +1616,7 @@ export class PseudoPathTracerEngine {
       // Semi-Baked World Cache: update only until converged; once frozen the
       // pass is skipped on the CPU too (true 0-ray cost).
       if (cfg.useWorldCache && this.cacheSamples < cfg.maxCacheSamples && this.cacheFBO) {
+        const cacheStart = this._diagStart(DIAG_PASS_CACHE);
         const srcIndex = this.cacheIndex;
         const dstIndex = 1 - srcIndex;
         const cacheProg = p.cacheUpdate;
@@ -1428,8 +1660,17 @@ export class PseudoPathTracerEngine {
         if (this.cacheSamples >= cfg.maxCacheSamples && this._bakedSunDir === null) {
           this._bakedSunDir = [sx, sy, sz];
         }
+        this._diagEnd(DIAG_PASS_CACHE, cacheStart);
+        if (this._diag.enabled) {
+          this._diagCachePasses += 1;
+          if (!this._diagCacheRanThisFrame) {
+            this._diagCacheRanThisFrame = true;
+            this._diagCacheFrames += 1;
+          }
+        }
       }
 
+      const ptStart = this._diagStart(DIAG_PASS_PATHTRACE);
       gl.bindFramebuffer(gl.FRAMEBUFFER, t.pathFBO[ndIndex]);
       gl.viewport(0, 0, rw, rh);
       gl.useProgram(prog);
@@ -1474,11 +1715,13 @@ export class PseudoPathTracerEngine {
       gl.uniform1f(this._loc(prog, 'uCellSize'), this.gridSize / 64.0);
       gl.uniform1f(this._loc(prog, 'uSceneEps'), 0.0005 * Math.max(4.0, this.gridSize));
       this._drawFullscreen();
+      this._diagEnd(DIAG_PASS_PATHTRACE, ptStart);
     }
 
     // Pass 2: temporal reprojection / accumulation (ping-pong).
     {
       const prog = p.temporal;
+      const tempStart = this._diagStart(DIAG_PASS_TEMPORAL);
       gl.bindFramebuffer(gl.FRAMEBUFFER, t.temporalFBO[writeTemporal]);
       gl.viewport(0, 0, rw, rh);
       gl.useProgram(prog);
@@ -1501,6 +1744,7 @@ export class PseudoPathTracerEngine {
       gl.uniform1i(this._loc(prog, 'uCameraMoved'), cameraMoved ? 1 : 0);
       gl.uniform1i(this._loc(prog, 'uEnableTemporal'), cfg.enableTemporal ? 1 : 0);
       this._drawFullscreen();
+      this._diagEnd(DIAG_PASS_TEMPORAL, tempStart);
     }
 
     // Pass 3: edge-stopping a-trous denoise (0..3 passes, ping-pong).
@@ -1510,6 +1754,7 @@ export class PseudoPathTracerEngine {
       const dst = i & 1;
       const inputTex = i === 0 ? t.accum[writeTemporal] : t.atrous[dst ^ 1];
       const prog = p.atrous;
+      const atrousStart = this._diagStart(DIAG_PASS_ATROUS0 + i);
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, t.atrousFBO[dst]);
       gl.viewport(0, 0, rw, rh);
@@ -1527,6 +1772,7 @@ export class PseudoPathTracerEngine {
       gl.uniform1f(this._loc(prog, 'uPhiNormal'), ATROUS_PHIS.normal);
       gl.uniform1f(this._loc(prog, 'uPhiDepth'), ATROUS_PHIS.depth);
       this._drawFullscreen();
+      this._diagEnd(DIAG_PASS_ATROUS0 + i, atrousStart);
 
       denoised = t.atrous[dst];
     }
@@ -1534,6 +1780,7 @@ export class PseudoPathTracerEngine {
     // Pass 4: composite to the canvas (albedo remodulation, tonemap, debug).
     {
       const prog = p.composite;
+      const compStart = this._diagStart(DIAG_PASS_COMPOSITE);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.canvas.width, this.canvas.height);
       gl.useProgram(prog);
@@ -1560,6 +1807,7 @@ export class PseudoPathTracerEngine {
       gl.uniformMatrix4fv(this._loc(prog, 'uInvViewProj'), false, invViewProj);
       gl.uniform1f(this._loc(prog, 'uMaxCacheSamples'), cfg.maxCacheSamples);
       this._drawFullscreen();
+      this._diagEnd(DIAG_PASS_COMPOSITE, compStart);
     }
 
     // First-person weapon overlay, drawn on top of the composited frame.
@@ -1567,6 +1815,7 @@ export class PseudoPathTracerEngine {
     // the same projection as the corridor camera (no FOV/aspect mismatch).
     if (this.viewmodel && this.viewmodelState && this.viewmodelState.weaponId) {
       const vs = this.viewmodelState;
+      const vmStart = this._diagStart(DIAG_PASS_VIEWMODEL);
       const vmCam = this.camera || {};
       const camFovDeg = vmCam.fov && Number.isFinite(vmCam.fov)
         ? vmCam.fov * 180 / Math.PI : undefined;
@@ -1591,8 +1840,10 @@ export class PseudoPathTracerEngine {
         console.warn('[pseudo-pt] viewmodel render failed:', err);
         this.viewmodelState = null;
       }
+      this._diagEnd(DIAG_PASS_VIEWMODEL, vmStart);
     }
 
+    if (this._diag.enabled) this._diagMeasuredFrames += 1;
     // Advance ping-pong state, snapshot camera history, clear moved flag.
     this.temporalIndex = writeTemporal;
     this.frameIndex += 1;
@@ -1603,6 +1854,13 @@ export class PseudoPathTracerEngine {
       if (this.camera) this.camera.moved = false;
     } catch (_) { /* read-only flag */ }
 
+    return this.getStats();
+  }
+
+  // Poll timer-query availability without rendering or blocking. Useful after
+  // a capture batch has paused the frame loop so the last results can retire.
+  pollDiagnostics() {
+    this._diagPoll();
     return this.getStats();
   }
 
@@ -1626,6 +1884,17 @@ export class PseudoPathTracerEngine {
     s.adaptiveScale = this.config.adaptiveScale;
     s.hdrFormat = this._hdrFormat ? this._hdrFormat.name : 'RGBA16F';
     s.historyFormat = this._historyFormat ? this._historyFormat.name : 'RGBA16F';
+    const ds = this._diagStats;
+    ds.enabled = this._diag.enabled;
+    ds.timerQuery = !!this._diagTimerExt;
+    ds.mode = this._diagMode();
+    ds.pendingQueries = this._diagPendingCount;
+    ds.measuredFrames = this._diagMeasuredFrames;
+    ds.cacheUpdatePasses = this._diagCachePasses;
+    ds.cacheUpdateFrames = this._diagCacheFrames;
+    ds.rayTotalsAvailable = false;
+    ds.cacheRays = null;
+    s.diagnostics = ds;
     return s;
   }
 }

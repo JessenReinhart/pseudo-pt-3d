@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<!--
+  Phase 0 deterministic capture harness (launcher/wrapper).
+
+  Contract with the capture tool:
+    1. Serve the repository root over HTTP, e.g.
+         python -m http.server 8080
+    2. Open:
+         http://localhost:8080/test/harness.html?scene=cornell&frames=120&seed=1
+       Optional render settings (all validated + clamped by the app frame):
+         renderScale, giBounces, denoisePasses, temporalReprojection,
+         useWorldCache, worldCacheStrength, maxCacheSamples, exposure,
+         sunElevationDeg, sunAzimuthDeg, sunIntensity, dynamicOrbitingLight
+    3. This page embeds the real app in an iframe:
+         <iframe id="app-frame" src="../index.html?harness=1&<same query>">
+    4. The app frame publishes window.__PSEUDO_PT_HARNESS__ once the world,
+       camera, engine and the first render-loop tick are ready.
+
+  Selectors / frame contract:
+    - Wrapper document: iframe#app-frame
+    - App frame window: document.getElementById('app-frame').contentWindow
+    - Harness API on the app frame window (NOT on this wrapper window):
+        contentWindow.__PSEUDO_PT_HARNESS__
+      with:
+        ready               -> boolean, engine.ready
+        scene               -> current reference scene name
+        scenes              -> known scene names
+        seed / frames       -> parsed URL values (bookkeeping only)
+        seedApplied         -> false (renderer has no seed hook; RNG is
+                               frame-index + pixel based)
+        getStats()          -> copy of engine stats (never the internal object)
+        getConfig()        -> copy of engine config
+        setConfig(partial)  -> apply render overrides, reset temporal history
+        setDebugView(mode)  -> 0..8, resets accumulation
+        resetAccumulation() -> sync dirty world, reset temporal history
+        setCamera({position,yaw,pitch}) -> resets matrices + temporal history
+        setScene(name)      -> rebuild reference world, apply defaults,
+                               reset cache/temporal, sync world
+
+  Cache lifecycle:\n    - A camera or debug-view change resets temporal accumulation only; it does\n      not discard the static world cache.\n    - A world/scene change syncs the dirty voxel volume and invalidates the\n      cache through the engine world-sync path.\n\n  The capture tool may either:
+    a) await contentWindow.__PSEUDO_PT_HARNESS__ via its own polling, or
+    b) listen for the 'pseudo-pt-harness-ready' event dispatched on the app
+       frame window when the API is published.
+
+  No gameplay systems exist in harness mode: no FpsGame/bots, no SoundEngine,
+  no viewmodel overlay, no pointer-lock/edit/keyboard handlers, no UI control
+  wiring. Only the canvas and render loop run. Harness time is frame-count
+  based (1/60s per rendered frame) so frame N is reproducible.
+
+  This wrapper is intentionally static: it never needs mouse or cursor input.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>Pseudo-PT Phase 0 Harness</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+    #app-frame { display: block; width: 100vw; height: 100vh; border: 0; }
+  </style>
+</head>
+<body>
+  <iframe id="app-frame" title="Pseudo-PT harness app frame" src="../index.html?harness=1" allow="autoplay; fullscreen"></iframe>
+  <script>
+    (function () {
+      // Forward every query parameter (scene, frames, seed, render settings)
+      // verbatim to the app frame. The app parses and clamps them; the wrapper
+      // never interprets or evals anything from the URL.
+      var params = new URLSearchParams(window.location.search);
+      var frame = document.getElementById('app-frame');
+      if (!frame) return;
+
+      // Drop any pre-existing harness flag to avoid a duplicated param, then
+      // re-add it exactly once.
+      params.delete('harness');
+      params.set('harness', '1');
+
+      // Preserve the original parameter order for stable capture URLs.
+      var query = params.toString();
+      var url = new URL('../index.html', window.location.href);
+      url.search = query ? '?' + query : '';
+      frame.src = url.href;
+
+      // Optional convenience bridge: resolve when the app frame publishes its
+      // harness API. Capture code may use this OR poll the frame window
+      // directly; both are supported.
+      window.__PSEUDO_PT_HARNESS_READY__ = new Promise(function (resolve) {
+        function check() {
+          try {
+            var appWin = frame.contentWindow;
+            if (appWin && appWin.__PSEUDO_PT_HARNESS__ && appWin.__PSEUDO_PT_HARNESS__.ready) {
+              var api = appWin.__PSEUDO_PT_HARNESS__;
+              try {
+                appWin.dispatchEvent(new Event('pseudo-pt-harness-ready'));
+              } catch (_) { /* older engines */ }
+              resolve(api);
+              return true;
+            }
+          } catch (_) { /* cross-origin or not loaded yet */ }
+          return false;
+        }
+
+        if (!check()) {
+          var timer = setInterval(function () {
+            if (check()) clearInterval(timer);
+          }, 50);
+          // Stop polling after 60s to avoid a leaked interval on failure.
+          setTimeout(function () { clearInterval(timer); }, 60000);
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -35,6 +35,72 @@ const WARM_CRYSTAL = 6;
 const CYAN_CRYSTAL = 7;
 const WHITE_PLASTER = 8;
 
+// Phase-0 deterministic reference scenes (see docs/RENDERING_ROADMAP.md M0).
+// Stable order; harness scripts and the CPU reference rely on it.
+export const REFERENCE_SCENE_NAMES = ['cornell', 'window', 'emissive', 'thinwall', 'dynlight'];
+
+// Plain serializable harness metadata, keyed by scene name. Renderer values
+// mirror PseudoPathTracerEngine.setConfig keys, except sun angles are given
+// in degrees (engine consumes radians; the harness converts). Sample points
+// are air positions just off a surface with a unit receiving normal.
+export const REFERENCE_SCENE_CONFIGS = {
+  cornell: {
+    description: 'Closed Cornell-style box: red west wall, blue east wall, white floor/back/front/ceiling, warm emissive ceiling panel, sun disabled.',
+    camera: { position: [32, 20, 39], yaw: -Math.PI / 2, pitch: 0 },
+    renderer: { sunElevationDeg: 45, sunAzimuthDeg: 35, sunIntensity: 0, dynamicOrbitingLight: false, exposure: 1.0, renderScale: 0.75, giBounces: 2, denoisePasses: 2, useWorldCache: true, worldCacheStrength: 1.0, maxCacheSamples: 48 },
+    samples: [
+      { name: 'floor_center', position: [32, 9.5, 32], normal: [0, 1, 0] },
+      { name: 'red_wall', position: [21.5, 20, 32], normal: [1, 0, 0] },
+      { name: 'blue_wall', position: [42.5, 20, 32], normal: [-1, 0, 0] },
+      { name: 'back_wall', position: [32, 20, 21.5], normal: [0, 0, 1] },
+      { name: 'under_panel', position: [32, 30.5, 32], normal: [0, 1, 0] },
+    ],
+  },
+  window: {
+    description: 'Closed white room with one side-window opening in the east wall; fixed sun (elev 45, azim 35) throws a patch on the floor. Samples contrast the sunlit patch against occluded floor.',
+    camera: { position: [22, 16, 30], yaw: 0, pitch: -0.05 },
+    renderer: { sunElevationDeg: 45, sunAzimuthDeg: 35, sunIntensity: 3.2, dynamicOrbitingLight: false, exposure: 1.0, renderScale: 0.75, giBounces: 2, denoisePasses: 2, useWorldCache: true, worldCacheStrength: 1.0, maxCacheSamples: 48 },
+    samples: [
+      { name: 'floor_sun_patch', position: [35, 9.5, 25], normal: [0, 1, 0] },
+      { name: 'floor_shade', position: [24, 9.5, 38], normal: [0, 1, 0] },
+      { name: 'wall_below_window', position: [42.5, 14, 30], normal: [-1, 0, 0] },
+      { name: 'west_wall_lit', position: [21.5, 18, 30], normal: [1, 0, 0] },
+    ],
+  },
+  emissive: {
+    description: 'Dark sealed stone room, sun off: warm crystal floor cluster west, cyan cluster east. Floor samples sit at increasing distance from each cluster.',
+    camera: { position: [32, 16, 39], yaw: -Math.PI / 2, pitch: -0.05 },
+    renderer: { sunElevationDeg: 45, sunAzimuthDeg: 35, sunIntensity: 0, dynamicOrbitingLight: false, exposure: 1.0, renderScale: 0.75, giBounces: 2, denoisePasses: 2, useWorldCache: true, worldCacheStrength: 1.0, maxCacheSamples: 48 },
+    samples: [
+      { name: 'near_warm_floor', position: [28.5, 9.5, 30.5], normal: [0, 1, 0] },
+      { name: 'mid_room_floor', position: [32, 9.5, 32], normal: [0, 1, 0] },
+      { name: 'near_cyan_floor', position: [35.5, 9.5, 30.5], normal: [0, 1, 0] },
+      { name: 'far_corner_floor', position: [32, 9.5, 55.5], normal: [0, 1, 0] },
+    ],
+  },
+  thinwall: {
+    description: 'Two chambers split by a one-voxel wall (x=32) with a narrow doorway (y9..13, z30..31); skylight over the bright east chamber only, fixed sun (elev 75, azim 35), camera on the dark west side. Dark-side floor samples divided by bright_control give the leak ratio.',
+    camera: { position: [22, 15, 40], yaw: 0, pitch: -0.05 },
+    renderer: { sunElevationDeg: 75, sunAzimuthDeg: 35, sunIntensity: 3.2, dynamicOrbitingLight: false, exposure: 1.0, renderScale: 0.75, giBounces: 2, denoisePasses: 2, useWorldCache: true, worldCacheStrength: 1.0, maxCacheSamples: 48 },
+    samples: [
+      { name: 'dark_center_floor', position: [24, 9.5, 32], normal: [0, 1, 0] },
+      { name: 'dark_divider_face', position: [31.5, 11, 28], normal: [-1, 0, 0] },
+      { name: 'dark_far_corner', position: [18.5, 9.5, 22.5], normal: [0, 1, 0] },
+      { name: 'bright_control', position: [35, 9.5, 30], normal: [0, 1, 0] },
+    ],
+  },
+  dynlight: {
+    description: 'Sealed neutral stone room with a central column, sun off, dynamicOrbitingLight on. The engine point light time-orbits, so samples are reproducible surface locations in the camera view, not fixed-light measurements.',
+    camera: { position: [32, 16, 41], yaw: -Math.PI / 2, pitch: -0.08 },
+    renderer: { sunElevationDeg: 45, sunAzimuthDeg: 35, sunIntensity: 0, dynamicOrbitingLight: true, exposure: 1.0, renderScale: 0.75, giBounces: 2, denoisePasses: 2, useWorldCache: true, worldCacheStrength: 1.0, maxCacheSamples: 48 },
+    samples: [
+      { name: 'view_floor_center', position: [32, 9.5, 37], normal: [0, 1, 0] },
+      { name: 'view_floor_left', position: [27, 9.5, 37], normal: [0, 1, 0] },
+      { name: 'view_floor_right', position: [37, 9.5, 37], normal: [0, 1, 0] },
+    ],
+  },
+};
+
 export class VoxelWorld {
   constructor(size = GRID_SIZE) {
     this.size = size;
@@ -779,6 +845,106 @@ export class VoxelWorld {
     this._rebuildOccupancy();
     this.markDirtyFull();
     return this;
+  }
+
+  /**
+   * Phase-0 deterministic reference worlds (docs/RENDERING_ROADMAP.md R0.2-R0.6).
+   * Clears the 64^3 volume, writes one of five fixed layouts straight into the
+   * typed array (bulk writes, no per-voxel occupancy recompute), rebuilds
+   * occupancy once, marks the world dirty-full, and returns
+   * REFERENCE_SCENE_CONFIGS[name]. Unknown names throw a RangeError.
+   * No RNG and no clock, so repeated calls produce identical data.
+   */
+  generateReferenceScene(name) {
+    if (!Object.prototype.hasOwnProperty.call(REFERENCE_SCENE_CONFIGS, name)) {
+      throw new RangeError(
+        `Unknown reference scene "${String(name)}". Expected one of: ${REFERENCE_SCENE_NAMES.join(', ')}`,
+      );
+    }
+
+    const s = this.size;
+    const data = this.data;
+    data.fill(0);
+
+    // Bulk typed-array writer, clamped to the grid. Every scene below builds
+    // its geometry through this, so a scene is a handful of box writes.
+    const fill = (x0, y0, z0, x1, y1, z1, m) => {
+      const xa = Math.max(0, Math.min(x0, x1)), xb = Math.min(s - 1, Math.max(x0, x1));
+      const ya = Math.max(0, Math.min(y0, y1)), yb = Math.min(s - 1, Math.max(y0, y1));
+      const za = Math.max(0, Math.min(z0, z1)), zb = Math.min(s - 1, Math.max(z0, z1));
+      for (let z = za; z <= zb; z++) {
+        const zOff = z * s * s;
+        for (let y = ya; y <= yb; y++) {
+          const off = zOff + y * s;
+          for (let x = xa; x <= xb; x++) data[off + x] = m;
+        }
+      }
+    };
+
+    switch (name) {
+      case 'cornell': this._fillCornell(fill); break;
+      case 'window': this._fillWindow(fill); break;
+      case 'emissive': this._fillEmissive(fill); break;
+      case 'thinwall': this._fillThinwall(fill); break;
+      case 'dynlight': this._fillDynlight(fill); break;
+      default: break;
+    }
+
+    this._rebuildOccupancy();
+    this.markDirtyFull();
+    return REFERENCE_SCENE_CONFIGS[name];
+  }
+
+  // cornell: sealed box, interior air x21..42, y9..30, z21..55. Red west wall
+  // (inner face x=20), blue east wall (inner face x=43), white floor, back,
+  // front and ceiling, warm emissive ceiling panel at y=31. Sun disabled.
+  _fillCornell(fill) {
+    fill(19, 7, 19, 44, 32, 57, WHITE_PLASTER);  // sealed shell
+    fill(21, 9, 21, 42, 30, 55, AIR);            // interior air
+    fill(19, 9, 21, 20, 30, 55, RED_BRICK);      // red west wall
+    fill(43, 9, 21, 44, 30, 55, BLUE_TILE);      // blue east wall
+    fill(27, 31, 27, 37, 31, 37, WARM_CRYSTAL);  // emissive ceiling panel
+  }
+
+  // window: sealed white room, interior air x21..42, y9..30, z21..42, with a
+  // single east-wall opening (x43..44, y18..25, z26..38) to the sky. Fixed sun
+  // (elev 45, azim 35) lands a patch on the floor around x29..36, z17..33.
+  _fillWindow(fill) {
+    fill(19, 7, 19, 44, 32, 44, WHITE_PLASTER);  // sealed shell
+    fill(21, 9, 21, 42, 30, 42, AIR);            // interior air
+    fill(43, 18, 26, 44, 25, 38, AIR);           // the only opening to the sky
+  }
+
+  // emissive: sealed dark stone room, interior air x21..42, y9..30, z21..55.
+  // Warm crystal cluster on the west floor, cyan cluster on the east floor.
+  _fillEmissive(fill) {
+    fill(19, 7, 19, 44, 32, 57, STONE);          // sealed shell
+    fill(21, 9, 21, 42, 30, 55, AIR);            // interior air
+    fill(23, 9, 29, 26, 13, 32, WARM_CRYSTAL);   // warm cluster (west)
+    fill(37, 9, 29, 40, 13, 32, CYAN_CRYSTAL);   // cyan cluster (east)
+  }
+
+  // thinwall: shell x15..44, y7..32, z19..57. Dark west chamber air x17..31,
+  // bright east chamber air x33..41, one-voxel divider at x=32 with a narrow
+  // doorway (y9..13, z30..31). Roof is open over the bright chamber only.
+  _fillThinwall(fill) {
+    fill(15, 7, 19, 44, 32, 57, WHITE_PLASTER);  // shell, includes the divider
+    fill(17, 9, 21, 31, 30, 55, AIR);            // dark chamber
+    fill(33, 9, 21, 41, 30, 55, AIR);            // bright chamber
+    fill(32, 9, 30, 32, 13, 31, AIR);            // narrow doorway
+    fill(33, 31, 21, 41, 32, 55, AIR);           // skylight over bright chamber
+  }
+
+  // dynlight: sealed neutral stone room, interior air x16..47, y9..30,
+  // z16..47, wide enough to contain the engine's orbiting point light
+  // (radius 14 around (32, 15, 32)). Central column plus two corner blocks
+  // stay clear of that orbit. Sun disabled.
+  _fillDynlight(fill) {
+    fill(14, 7, 14, 49, 32, 49, STONE);          // sealed shell
+    fill(16, 9, 16, 47, 30, 47, AIR);            // interior air
+    fill(30, 9, 30, 34, 22, 34, STONE);          // central column
+    fill(16, 9, 16, 19, 13, 19, STONE);          // corner block, north-west
+    fill(44, 9, 16, 47, 13, 19, STONE);          // corner block, north-east
   }
 
   /**

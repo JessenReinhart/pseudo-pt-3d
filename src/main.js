@@ -6,6 +6,23 @@ import { FpsGame, WEAPON_ORDER } from './fps.js';
 import { SoundEngine } from './audio.js';
 
 /**
+ * Harness mode: `index.html?harness=1` boots a deterministic reference-scene
+ * renderer driven by the capture tool (test/harness.html). Detected only from
+ * the `harness=1` query param; anything else is a normal app boot.
+ *
+ * Frame contract (see test/harness.html):
+ *   - App frame window exposes `window.__PSEUDO_PT_HARNESS__` once the world,
+ *     camera, engine and the first RAF render are all ready.
+ *   - { ready, scene, getStats(), getConfig(), setConfig(partial),
+ *     setDebugView(mode), resetAccumulation(), setCamera({position,yaw,pitch}),
+ *     setScene(name) }
+ *   - getStats() returns a copy of engine stats (never the internal object).
+ *   - `frames` and `seed` are accepted on the URL for capture bookkeeping.
+ *     The shaders derive their RNG from frame index + pixel coords; there is
+ *     no seed uniform, so `seed` is parsed and reported but not applied.
+ */
+
+/**
  * Bootstraps the Pseudo Path Tracing demo in hybrid mode:
  *   canvas -> WebGL2 check -> VoxelWorld + Camera + engine -> initUI -> RAF.
  *
@@ -43,7 +60,8 @@ const DEFAULT_CONFIG = Object.freeze({
   dynamicOrbitingLight: true,
   useDynamicLight: true,
   useWorldCache: true,
-  worldCacheStrength: 0.65,
+  // Keep one consistent default with the HTML slider (value="1").
+  worldCacheStrength: 1.0,
   maxCacheSamples: 48,
   sunElevation: (45 * Math.PI) / 180,
   sunElevationRad: (45 * Math.PI) / 180,
@@ -58,6 +76,267 @@ const DEFAULT_CONFIG = Object.freeze({
 });
 
 const SANDBOX_CAMERA = Object.freeze({ position: [32, 18, 54], yaw: -Math.PI / 2, pitch: -0.18 });
+
+// Harness URL schema. Every value is parsed with a fixed rule; nothing from
+// the query string is evaluated.
+const HARNESS_SCENES = Object.freeze(['cornell', 'window', 'emissive', 'thinwall', 'dynlight']);
+const HARNESS_QUERY_SCHEMA = Object.freeze({
+  renderScale: { type: 'number', min: 0.35, max: 1.0 },
+  giBounces: { type: 'integer', min: 1, max: 3 },
+  denoisePasses: { type: 'integer', min: 0, max: 3 },
+  temporalReprojection: { type: 'boolean' },
+  useWorldCache: { type: 'boolean' },
+  worldCacheStrength: { type: 'number', min: 0, max: 4 },
+  maxCacheSamples: { type: 'integer', min: 1, max: 256 },
+  exposure: { type: 'number', min: 0.01, max: 16 },
+  sunElevationDeg: { type: 'number', min: -90, max: 90 },
+  sunAzimuthDeg: { type: 'number', min: 0, max: 360 },
+  sunIntensity: { type: 'number', min: 0, max: 64 },
+  dynamicOrbitingLight: { type: 'boolean' },
+});
+
+function parseHarnessConfig(params) {
+  const out = {};
+  if (!params) return out;
+  for (const key of Object.keys(HARNESS_QUERY_SCHEMA)) {
+    if (!params.has(key)) continue;
+    const raw = params.get(key);
+    const spec = HARNESS_QUERY_SCHEMA[key];
+    if (spec.type === 'boolean') {
+      const value = String(raw).trim().toLowerCase();
+      if (/^(1|true|yes|on)$/.test(value)) out[key] = true;
+      else if (/^(0|false|no|off)$/.test(value)) out[key] = false;
+      else continue;
+    } else {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) continue;
+      out[key] = Math.min(spec.max, Math.max(spec.min, spec.type === 'integer' ? Math.trunc(n) : n));
+    }
+  }
+  return out;
+}
+
+/**
+ * Scene selection. An explicit `scene=` is returned verbatim so an unknown
+ * name fails loudly in applyReferenceScene (no silent fallback to another
+ * scene). Without the param, cornell is the default reference scene.
+ */
+function harnessSceneName(params) {
+  const requested = params && typeof params.get === 'function' ? params.get('scene') : null;
+  if (requested) return requested;
+  return 'cornell';
+}
+
+function harnessCameraFromScene(sceneConfig) {
+  const cam = sceneConfig && sceneConfig.camera;
+  if (!cam || typeof cam !== 'object') return null;
+  const pos = Array.isArray(cam.position) && cam.position.length >= 3
+    ? cam.position.map(Number) : null;
+  const yaw = Number(cam.yaw);
+  const pitch = Number(cam.pitch);
+  if (!pos || !pos.every(Number.isFinite) || !Number.isFinite(yaw) || !Number.isFinite(pitch)) return null;
+  return { position: pos.slice(0, 3), yaw, pitch };
+}
+
+function copyStats(stats) {
+  const out = {};
+  if (!stats || typeof stats !== 'object') return out;
+  for (const k of Object.keys(stats)) {
+    const v = stats[k];
+    if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string') out[k] = v;
+    else if (k === 'diagnostics' && v && typeof v === 'object') {
+      out.diagnostics = { ...v, passes: Array.isArray(v.passes) ? v.passes.map((pass) => ({ ...pass })) : [] };
+    }
+  }
+  return out;
+}
+
+function configSnapshot(engine) {
+  const cfg = engine && engine.config && typeof engine.config === 'object' ? engine.config : {};
+  const out = {};
+  for (const k of Object.keys(cfg)) {
+    const v = cfg[k];
+    if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'string') out[k] = v;
+  }
+  return out;
+}
+
+function applyCamera(camera, view) {
+  if (!camera || !view) return false;
+  try {
+    if (Array.isArray(camera.position)) {
+      camera.position[0] = view.position[0];
+      camera.position[1] = view.position[1];
+      camera.position[2] = view.position[2];
+    } else {
+      camera.position = view.position.slice();
+    }
+    camera.yaw = view.yaw;
+    camera.pitch = Math.max(-1.52, Math.min(1.52, view.pitch));
+    camera.moved = true;
+    // Rebuild matrices and reset previous-frame reprojection state so the
+    // next render starts from a clean temporal history.
+    if (typeof camera.updateMatrices === 'function') camera.updateMatrices();
+    if (typeof camera.snapshotPrev === 'function') camera.snapshotPrev();
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Read REFERENCE_SCENE_CONFIGS from the world module (worker A contract).
+ * Checked as a module namespace export first, then off the world instance /
+ * class, so the harness works whether world.js attaches the map to the class
+ * or exports it directly. Returns null when world.js has not landed the
+ * export yet.
+ */
+function referenceSceneConfigs(world, moduleExports) {
+  try {
+    const candidates = [
+      moduleExports && moduleExports.REFERENCE_SCENE_CONFIGS,
+      world && world.REFERENCE_SCENE_CONFIGS,
+      world && world.constructor && world.constructor.REFERENCE_SCENE_CONFIGS,
+    ];
+    const cfg = candidates.find((c) => c && typeof c === 'object');
+    if (!cfg) return null;
+    if (Array.isArray(cfg)) {
+      const map = {};
+      for (const entry of cfg) {
+        if (entry && entry.name && entry.config) map[entry.name] = entry.config;
+      }
+      return map;
+    }
+    return cfg;
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Rebuild the reference world for `name`, apply its explicit camera and
+ * renderer parameters, then reset temporal/cache state so the previous frame
+ * and baked cache cannot leak into the new scene.
+ *
+ * `overrides` (parsed and clamped from the URL) are merged after the scene
+ * defaults so capture settings win.
+ */
+function applyReferenceScene(world, camera, engine, name, overrides) {
+  if (!world || typeof world.generateReferenceScene !== 'function') return null;
+  // generateReferenceScene throws RangeError on unknown names, rebuilds the
+  // 64^3 volume deterministically and returns REFERENCE_SCENE_CONFIGS[name].
+  let sceneConfig = null;
+  try {
+    sceneConfig = world.generateReferenceScene(name);
+  } catch (_) {
+    return null;
+  }
+  if (!sceneConfig || typeof sceneConfig !== 'object') return null;
+
+  // Scene `renderer` defaults first, capture overrides after (overrides win).
+  // Sun degrees convert to engine radians via buildHarnessEngineConfig.
+  const merged = {};
+  const sceneRenderer = sceneConfig.renderer && typeof sceneConfig.renderer === 'object'
+    ? sceneConfig.renderer
+    : (sceneConfig.render && typeof sceneConfig.render === 'object' ? sceneConfig.render : null);
+  if (sceneRenderer) Object.assign(merged, sceneRenderer);
+  Object.assign(merged, overrides || {});
+  const render = buildHarnessEngineConfig(merged);
+
+  const cameraOverride = (sceneConfig.camera && typeof sceneConfig.camera === 'object')
+    && (Array.isArray(sceneConfig.camera.position) || typeof sceneConfig.camera.yaw === 'number')
+    ? sceneConfig.camera : null;
+
+  if (camera && cameraOverride && applyCamera(camera, cameraOverride)) {
+    // Camera changed: invalidate reprojection history before the cache bake.
+    if (typeof camera.snapshotPrev === 'function') camera.snapshotPrev();
+  }
+
+  if (engine) {
+    if (typeof engine.syncWorldIfDirty === 'function') engine.syncWorldIfDirty();
+    if (typeof engine.invalidateCache === 'function') engine.invalidateCache();
+    if (typeof engine.resetAccumulation === 'function') engine.resetAccumulation();
+    if (typeof engine.setConfig === 'function' && Object.keys(render).length > 0) {
+      engine.setConfig(render);
+    }
+  }
+  return { name, config: sceneConfig, camera: cameraOverride, render };
+}
+
+function normalizeHarnessCamera(view) {
+  if (!view || typeof view !== 'object') return null;
+  const pos = Array.isArray(view.position) && view.position.length >= 3
+    ? view.position.slice(0, 3).map(Number) : null;
+  const yaw = Number(view.yaw);
+  const pitch = Number(view.pitch);
+  if (!pos || !pos.every(Number.isFinite) || !Number.isFinite(yaw) || !Number.isFinite(pitch)) return null;
+  return { position: pos, yaw, pitch: Math.max(-1.52, Math.min(1.52, pitch)) };
+}
+
+/**
+ * Map either a URLSearchParams or a plain object into engine.setConfig keys.
+ * Sun degrees convert to radians; unknown keys are dropped (no eval, no
+ * arbitrary property passthrough).
+ */
+function buildHarnessEngineConfig(source) {
+  const raw = {};
+  if (source && typeof source.get === 'function' && typeof source.has === 'function') {
+    Object.assign(raw, parseHarnessConfig(source));
+  } else if (source && typeof source === 'object') {
+    for (const k of Object.keys(HARNESS_QUERY_SCHEMA)) {
+      if (!Object.prototype.hasOwnProperty.call(source, k)) continue;
+      const v = source[k];
+      if (v === undefined || v === null) continue;
+      const spec = HARNESS_QUERY_SCHEMA[k];
+      if (spec.type === 'boolean') {
+        raw[k] = typeof v === 'string' ? /^(1|true|yes|on)$/i.test(v) : !!v;
+      } else {
+        const n = Number(v);
+        if (!Number.isFinite(n)) continue;
+        raw[k] = spec.type === 'integer' ? Math.trunc(n) : n;
+      }
+    }
+  }
+  const out = {};
+  const numOr = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const degToRad = (d) => (d * Math.PI) / 180;
+  if (raw.sunElevationDeg !== undefined) {
+    const n = numOr(raw.sunElevationDeg);
+    if (n !== undefined) out.sunElevation = degToRad(Math.max(-90, Math.min(90, n)));
+  } else if (raw.sunElevation !== undefined) {
+    const n = numOr(raw.sunElevation);
+    if (n !== undefined) out.sunElevation = n;
+  }
+  if (raw.sunAzimuthDeg !== undefined) {
+    const n = numOr(raw.sunAzimuthDeg);
+    if (n !== undefined) out.sunAzimuth = degToRad(Math.max(0, Math.min(360, n)));
+  } else if (raw.sunAzimuth !== undefined) {
+    const n = numOr(raw.sunAzimuth);
+    if (n !== undefined) out.sunAzimuth = n;
+  }
+  for (const k of [
+    'renderScale', 'giBounces', 'denoisePasses', 'temporalReprojection',
+    'useWorldCache', 'worldCacheStrength', 'maxCacheSamples', 'exposure',
+    'sunIntensity', 'dynamicOrbitingLight',
+  ]) {
+    if (raw[k] === undefined) continue;
+    if (k === 'temporalReprojection' || k === 'useWorldCache' || k === 'dynamicOrbitingLight') {
+      out[k] = !!raw[k];
+    } else {
+      const n = numOr(raw[k]);
+      if (n !== undefined) out[k] = n;
+    }
+  }
+  if (source && typeof source === 'object'
+    && !(typeof source.get === 'function' && typeof source.has === 'function')) {
+    const dbg = numOr(source.debugView !== undefined ? source.debugView : source.debugMode);
+    if (dbg !== undefined) out.debugMode = Math.max(0, Math.min(8, Math.trunc(dbg)));
+  }
+  return out;
+}
 
 function setLoading(pct, label) {
   const screen = document.getElementById('loading-screen');
@@ -137,7 +416,350 @@ function isTypingTarget(target) {
   return false;
 }
 
+/**
+ * Harness-only boot. Same renderer, but none of the game systems:
+ * no FpsGame (bots/physics), no SoundEngine, no viewmodel overlay, no
+ * pointer-lock / edit / gameplay handlers, no gameplay HUD update. Only the
+ * canvas and the render loop are kept. The render loop deliberately ignores
+ * keyboard state and pointer-lock deltas so frames are purely camera-driven.
+ *
+ * World/camera/engine are all initialized here, then the scene defaults +
+ * URL overrides are applied via applyReferenceScene(). The capture API
+ * `window.__PSEUDO_PT_HARNESS__` is published after the render loop is live.
+ */
+async function runHarnessBoot(canvas, params) {
+  let world = null;
+  let camera = null;
+  let engine = null;
+
+  setLoading(10, 'Generating reference scene (harness)');
+  await yieldFrame();
+
+  try {
+    world = new VoxelWorld();
+  } catch (err) {
+    showError(
+      'Voxel world failed to initialise',
+      String(err && err.message ? err.message : err),
+      'Check src/world.js exports (GRID_SIZE, MATERIALS, VoxelWorld).',
+    );
+    return;
+  }
+  await yieldFrame();
+
+  try {
+    camera = new Camera();
+  } catch (err) {
+    showError(
+      'Camera failed to initialise',
+      String(err && err.message ? err.message : err),
+      'Check src/camera.js exports (Camera).',
+    );
+    return;
+  }
+
+  // Defensive defaults if the camera constructor leaves state unset.
+  try {
+    if (camera && camera.position === undefined) camera.position = [32, 28, 52];
+    if (camera && camera.yaw === undefined) camera.yaw = Math.PI * 0.75;
+    if (camera && camera.pitch === undefined) camera.pitch = -0.2;
+    if (camera && camera.moved === undefined) camera.moved = false;
+    if (camera && typeof camera.setAspect === 'function') {
+      const { w, h } = viewportSize();
+      camera.setAspect(w / h);
+    }
+  } catch (_) { /* non-fatal */ }
+
+  try {
+    engine = new PseudoPathTracerEngine(canvas, world, camera);
+  } catch (_) {
+    try {
+      engine = new PseudoPathTracerEngine();
+    } catch (err) {
+      showError(
+        'Renderer failed to initialise',
+        String(err && err.message ? err.message : err),
+        'Check src/engine.js exports (PseudoPathTracerEngine).',
+      );
+      return;
+    }
+  }
+
+  try {
+    if (engine && typeof engine.init === 'function') {
+      await engine.init((pct, label) => setLoading(pct, label));
+    }
+    if (engine && typeof engine.setConfig === 'function') engine.setConfig({ ...DEFAULT_CONFIG });
+    if (engine && typeof engine.resize === 'function') {
+      const { w, h } = viewportSize();
+      engine.resize(w, h);
+    }
+  } catch (err) {
+    showError(
+      'Renderer init failed',
+      String(err && err.message ? err.message : err),
+      'Ensure you are on a WebGL2-capable browser/GPU and serve the files over http(s), not file://.',
+    );
+    return;
+  }
+
+  // Keep texture and viewmodel paths inert in harness mode: the reference
+  // scenes are procedural and the harness camera must not pay for weapon
+  // overlay work. Guard because engine internals may change names.
+  try {
+    if (engine) {
+      engine._useTextures = false;
+      engine.viewmodelState = null;
+      engine.viewmodel = null;
+    }
+  } catch (_) { /* ignore */ }
+
+  // Informative scene list: combine world-module exports (when present) with
+  // the fixed reference set so setScene() validates unknown names early.
+  let worldModule = null;
+  let knownScenes = HARNESS_SCENES;
+  try {
+    worldModule = await import('./world.js');
+    if (worldModule) {
+      const names = new Set(HARNESS_SCENES);
+      if (Array.isArray(worldModule.REFERENCE_SCENE_NAMES)) {
+        for (const n of worldModule.REFERENCE_SCENE_NAMES) names.add(String(n));
+      }
+      const moduleConfigs = worldModule.REFERENCE_SCENE_CONFIGS;
+      if (moduleConfigs && typeof moduleConfigs === 'object') {
+        for (const n of Object.keys(moduleConfigs)) names.add(String(n));
+      }
+      knownScenes = Object.freeze(Array.from(names).sort());
+    }
+  } catch (_) {
+    worldModule = null;
+  }
+
+  const baseScene = harnessSceneName(params);
+
+  // Apply scene explicitly via its exported config, then layer URL overrides
+  // on top. Unknown scenes fail loudly (no corridor fallback).
+  const overrides = buildHarnessEngineConfig(params);
+  const applied = applyReferenceScene(world, camera, engine, baseScene, overrides);
+  if (!applied) {
+    showError(
+      'Reference scene unavailable',
+      `Scene "${params.get('scene') || baseScene}" is not exported by src/world.js yet.`,
+      'Expected VoxelWorld.generateReferenceScene(name) + REFERENCE_SCENE_CONFIGS from worker A.',
+    );
+    return;
+  }
+  const sceneView = harnessCameraFromScene(applied.config);
+  if (sceneView) applyCamera(camera, sceneView);
+
+  if (engine) {
+    try {
+      engine.viewmodel = null;
+      engine.viewmodelState = null;
+      engine._useTextures = false;
+      if (typeof engine.setMuzzleFlash === 'function') {
+        engine.setMuzzleFlash(false, [0, 0, 0], 0, [1, 1, 1]);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function onResize() {
+    const { w, h } = viewportSize();
+    try {
+      if (camera && typeof camera.setAspect === 'function') camera.setAspect(w / h);
+    } catch (_) { /* ignore */ }
+    try {
+      if (engine && typeof engine.resize === 'function') engine.resize(w, h);
+    } catch (err) {
+      console.warn('[pseudo-pt harness] resize failed:', err);
+    }
+  }
+  window.addEventListener('resize', onResize);
+  onResize();
+
+  // Deterministic-fixed render config: continuous accumulation until the
+  // capture tool reads frames; camera matrices are reset after every change.
+  try {
+    if (camera && typeof camera.updateMatrices === 'function') camera.updateMatrices();
+    if (camera && typeof camera.snapshotPrev === 'function') camera.snapshotPrev();
+    if (engine && typeof engine.syncWorldIfDirty === 'function') engine.syncWorldIfDirty();
+    if (engine && typeof engine.invalidateCache === 'function') engine.invalidateCache();
+  } catch (_) { /* ignore */ }
+
+  // Engine.init() warms its own pipeline with two frames. The harness owns a
+  // separate fixed-step clock, so reset the shader frame index after the
+  // reference scene invalidates the warm-up cache and before capture begins.
+  try {
+    if (engine) {
+      engine.frameIndex = 0;
+      if (typeof engine.resetAccumulation === 'function') engine.resetAccumulation();
+    }
+  } catch (_) { /* optional engine internals */ }
+  // Keep the render loop paused until the capture controller explicitly
+  // advances it. This prevents load/RAF timing from shifting shader frame RNG.
+  setLoading(100, 'Ready');
+  hideLoading(false);
+
+  // Harness render loop: no keyboard movement, no FPS step, no sound. Time is
+  // frame-count based (1/60s per frame) instead of wall clock, so the
+  // orbiting dynamic light lands at the same position after N frames on
+  // every run; capture tools can therefore reproduce a given frame.
+  let loopLive = false;
+  let loopPaused = true;
+  let frameCount = 0;
+  function frame() {
+    requestAnimationFrame(frame);
+    loopLive = true;
+    if (loopPaused) return;
+    try {
+      if (engine && typeof engine.render === 'function') {
+        engine.render(frameCount / 60);
+      }
+      frameCount += 1;
+    } catch (err) {
+      console.error('[pseudo-pt harness] frame error:', err);
+    }
+  }
+  requestAnimationFrame(frame);
+
+  // Publish the capture API after the loop is scheduled: the first RAF tick
+  // renders at the next animation frame, so gate readiness on loop liveness.
+  const waitForFirstTick = () => new Promise((resolve) => {
+    const poll = () => {
+      if (loopLive) resolve();
+      else requestAnimationFrame(poll);
+    };
+    poll();
+  });
+  await waitForFirstTick();
+
+  const parsedSeed = (() => {
+    if (!params.has('seed')) return null;
+    const n = Number(params.get('seed'));
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  })();
+  const framesTarget = (() => {
+    if (!params.has('frames')) return null;
+    const n = Number(params.get('frames'));
+    return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+  })();
+
+  // Mutable scene name so setScene() updates the reported scene without
+  // re-creating the API object (capture code holds one reference).
+  const apiState = { scene: applied.name };
+
+  const api = {
+    get ready() { return !!(engine && engine.ready); },
+    get frameIndex() { return frameCount; },
+    get scene() { return apiState.scene; },
+    get scenes() { return knownScenes; },
+    get seed() { return parsedSeed; },
+    get frames() { return framesTarget; },
+    // No seed hook exists in the renderer (RNG is frame-index + pixel based);
+    // `seed` is parsed and reported for capture bookkeeping only.
+    get seedApplied() { return false; },
+    getStats() {
+      try {
+        if (engine && typeof engine.getStats === 'function') return copyStats(engine.getStats());
+      } catch (_) { /* ignore */ }
+      return {};
+    },
+    getConfig() { return configSnapshot(engine); },
+    setDiagnostics(options = {}) {
+      if (!engine || typeof engine.setDiagnostics !== 'function') return false;
+      engine.setDiagnostics(options);
+      return true;
+    },
+    pollDiagnostics() {
+      if (engine && typeof engine.pollDiagnostics === 'function') return copyStats(engine.pollDiagnostics());
+      return copyStats(engine && typeof engine.getStats === 'function' ? engine.getStats() : {});
+    },
+    pause() { loopPaused = true; return frameCount; },
+    resume() { loopPaused = false; return frameCount; },
+    renderFrames(count = 1) {
+      loopPaused = true;
+      const requested = Number(count);
+      const n = Number.isFinite(requested) ? Math.max(0, Math.min(4096, Math.trunc(requested))) : 1;
+      for (let i = 0; i < n; i++) {
+        if (engine && typeof engine.render === 'function') engine.render(frameCount / 60);
+        frameCount += 1;
+      }
+      return { frameIndex: frameCount, ...copyStats(engine && typeof engine.getStats === 'function' ? engine.getStats() : {}) };
+    },
+    setConfig(partial) {
+      const next = buildHarnessEngineConfig(partial);
+      if (engine && typeof engine.setConfig === 'function' && Object.keys(next).length > 0) {
+        engine.setConfig(next);
+      }
+      try {
+        if (camera && typeof camera.updateMatrices === 'function') camera.updateMatrices();
+        if (camera && typeof camera.snapshotPrev === 'function') camera.snapshotPrev();
+        if (engine && typeof engine.syncWorldIfDirty === 'function') engine.syncWorldIfDirty();
+        if (engine && typeof engine.resetAccumulation === 'function') engine.resetAccumulation();
+      } catch (_) { /* ignore */ }
+      return configSnapshot(engine);
+    },
+    setDebugView(mode) {
+      const n = Math.max(0, Math.min(8, Math.trunc(Number(mode) || 0)));
+      if (engine && typeof engine.setConfig === 'function') engine.setConfig({ debugMode: n });
+      if (engine && typeof engine.resetAccumulation === 'function') engine.resetAccumulation();
+      return n;
+    },
+    resetAccumulation() {
+      if (engine && typeof engine.syncWorldIfDirty === 'function') {
+        try { engine.syncWorldIfDirty(); } catch (_) { /* ignore */ }
+      }
+      if (engine && typeof engine.resetAccumulation === 'function') {
+        try { engine.resetAccumulation(); } catch (_) { /* ignore */ }
+      }
+      try {
+        if (engine && typeof engine.getStats === 'function') return copyStats(engine.getStats());
+      } catch (_) { /* ignore */ }
+      return {};
+    },
+    setCamera(view) {
+      const normalized = normalizeHarnessCamera(view);
+      if (!normalized) return false;
+      if (!applyCamera(camera, normalized)) return false;
+      try {
+        if (engine && typeof engine.syncWorldIfDirty === 'function') engine.syncWorldIfDirty();
+        if (engine && typeof engine.resetAccumulation === 'function') engine.resetAccumulation();
+      } catch (_) { /* ignore */ }
+      return true;
+    },
+    setScene(name) {
+      const next = applyReferenceScene(world, camera, engine, String(name), overrides);
+      if (!next) return false;
+      try {
+        if (engine) {
+          engine.viewmodel = null;
+          engine.viewmodelState = null;
+          engine._useTextures = false;
+          if (typeof engine.setMuzzleFlash === 'function') {
+            engine.setMuzzleFlash(false, [0, 0, 0], 0, [1, 1, 1]);
+          }
+        }
+        const view = harnessCameraFromScene(next.config);
+        if (view) applyCamera(camera, view);
+        if (engine && typeof engine.syncWorldIfDirty === 'function') engine.syncWorldIfDirty();
+        if (engine && typeof engine.invalidateCache === 'function') engine.invalidateCache();
+      } catch (_) { /* ignore */ }
+      apiState.scene = next.name;
+      return true;
+    },
+  };
+
+  try {
+    window.__PSEUDO_PT_HARNESS__ = api;
+  } catch (_) { /* ignore */ }
+}
+
 async function boot() {
+  // Harness detection: only `harness=1` switches the app into reference-scene
+  // capture mode. No query param (or any other value) keeps normal boot.
+  const harnessParams = new URLSearchParams(window.location.search);
+  const harnessMode = harnessParams.get('harness') === '1';
+
   const canvas = document.getElementById('gl-canvas');
   if (!canvas) {
     showError(
@@ -188,6 +810,11 @@ async function boot() {
 
   setLoading(5, 'Generating voxel world');
   await yieldFrame();
+
+  if (harnessMode) {
+    await runHarnessBoot(canvas, harnessParams);
+    return;
+  }
 
   try {
     world = new VoxelWorld();

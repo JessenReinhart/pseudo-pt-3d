@@ -1,0 +1,1718 @@
+{
+  "schemaVersion": "pseudo-pt-3d.reference-gi/1",
+  "estimator": "Deterministic CPU first-bounce reference estimator (direct sun + dynamic point light NEE, emissive hits, procedural sky misses). Not a path-tracer ground truth: no recursive GI, no voxel AO, no primary textures, metal shaded as diffuse, sun disk excluded from sky.",
+  "estimatorId": "cpu-first-bounce-reference",
+  "seed": 1,
+  "samplesPerPoint": 2048,
+  "maxDistance": 80,
+  "deterministic": true,
+  "metadata": {
+    "generator": "tools/reference-gi.mjs",
+    "prng": "mulberry32",
+    "seedDerivation": "fnv-style mix of (seed, sceneIndex, sampleIndex, streamIndex)",
+    "angularWeighting": {
+      "isotropic": "uniform sphere, pdf 1/(4 pi), estimate = mean(L)",
+      "cosine": "cosine hemisphere about the supplied normal, pdf cos/pi, estimate = mean(L) = E/pi"
+    },
+    "radianceModel": {
+      "miss": "skyGradient(dir) with sun disk excluded (shader skyColor(dir, false))",
+      "emissive": "shader matEmission(), unclamped",
+      "diffuse": "shader PALETTE albedo * (sun E/pi + point light E/pi), each with one CPU shadow ray",
+      "recursiveGI": "none (first bounce only)"
+    },
+    "constants": {
+      "palette": [
+        [
+          0.5,
+          0.5,
+          0.5
+        ],
+        [
+          0.56,
+          0.58,
+          0.61
+        ],
+        [
+          0.68,
+          0.22,
+          0.14
+        ],
+        [
+          0.18,
+          0.5,
+          0.16
+        ],
+        [
+          0.14,
+          0.36,
+          0.72
+        ],
+        [
+          0.95,
+          0.74,
+          0.3
+        ],
+        [
+          1,
+          0.62,
+          0.26
+        ],
+        [
+          0.26,
+          0.84,
+          1
+        ],
+        [
+          0.86,
+          0.85,
+          0.82
+        ]
+      ],
+      "emission": [
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ],
+        [
+          6,
+          3.4799999999999995,
+          1.32
+        ],
+        [
+          1.21,
+          4.4,
+          5.5
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "sunColor": [
+        1,
+        0.94,
+        0.82
+      ],
+      "dynamicLightColor": [
+        8,
+        5.2,
+        3
+      ],
+      "dynamicLightAttenuation": "1 / (0.5 + d2 * 0.12)",
+      "dynamicLightGate": 0.004,
+      "skyZenith": [
+        0.07,
+        0.19,
+        0.5
+      ],
+      "skyHorizon": [
+        0.58,
+        0.72,
+        0.9
+      ],
+      "skyGround": [
+        0.075,
+        0.075,
+        0.095
+      ],
+      "skyGain": 1.1
+    },
+    "simplifications": [
+      "No recursive GI: rays terminate at the first surface hit.",
+      "Metal id 5 shaded with the diffuse albedo * direct approximation instead of mirroring.",
+      "Voxel ambient occlusion (computeVoxelAO) not applied.",
+      "Primary-hit textures (applyPrimaryTexture) not applied; flat palette albedo.",
+      "Sun disk excluded from sky radiance to avoid double counting NEE.",
+      "Single deterministic sun shadow ray (no SUN_ANGLE jitter, no penumbra).",
+      "Emissive radiance not clamped by the diffuse-bounce min(em, 7.0).",
+      "Rays beyond --max-distance are treated as sky misses.",
+      "Does not reproduce cache_update.frag empirical weights (0.55 sky / 0.85 emissive / 0.45 feedback)."
+    ],
+    "dateIndependent": true
+  },
+  "scenes": [
+    {
+      "name": "cornell",
+      "description": "Closed Cornell-style box: red west wall, blue east wall, white floor/back/front/ceiling, warm emissive ceiling panel, sun disabled.",
+      "camera": {
+        "position": [
+          32,
+          20,
+          39
+        ],
+        "yaw": -1.5707963267948966,
+        "pitch": 0
+      },
+      "renderer": {
+        "sunElevationDeg": 45,
+        "sunAzimuthDeg": 35,
+        "sunIntensity": 0,
+        "dynamicOrbitingLight": false,
+        "exposure": 1,
+        "renderScale": 0.75,
+        "giBounces": 2,
+        "denoisePasses": 2,
+        "useWorldCache": true,
+        "worldCacheStrength": 1,
+        "maxCacheSamples": 48
+      },
+      "lighting": {
+        "sunDir": [
+          0.5792279653395692,
+          0.7071067811865475,
+          0.40557978767263886
+        ],
+        "sunIntensity": 0,
+        "sunEnabled": false,
+        "dynamicEnabled": false,
+        "lightPos": [
+          46,
+          15,
+          32
+        ],
+        "lightColor": [
+          0,
+          0,
+          0
+        ],
+        "time": 0
+      },
+      "gridSize": 64,
+      "eps": 0.032,
+      "samplePoints": [
+        {
+          "name": "floor_center",
+          "position": [
+            32,
+            9.5,
+            32
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.15234375,
+            0.08835937499999995,
+            0.03351562499999999
+          ],
+          "isotropicStandardErrorRGB": [
+            0.02085634788236435,
+            0.012096681771771318,
+            0.004588396534120159
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.4453125,
+            0.2582812500000005,
+            0.09796874999999966
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.0347533986741747,
+            0.020156971231021337,
+            0.007645747708318442
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 52,
+              "diffuse": 1996,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 250,
+              "4": 265,
+              "6": 52,
+              "8": 1481
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 152,
+              "diffuse": 1896,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 441,
+              "4": 473,
+              "6": 152,
+              "8": 982
+            }
+          }
+        },
+        {
+          "name": "red_wall",
+          "position": [
+            21.5,
+            20,
+            32
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.158203125,
+            0.09175781249999994,
+            0.03480468749999999
+          ],
+          "isotropicStandardErrorRGB": [
+            0.02124299656238105,
+            0.012320938006181007,
+            0.004673459243723834
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.4892578125,
+            0.28376953125000065,
+            0.10763671874999961
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.036283481762133356,
+            0.021044419422037358,
+            0.00798236598766934
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 54,
+              "diffuse": 1994,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 1031,
+              "4": 179,
+              "6": 54,
+              "8": 784
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 167,
+              "diffuse": 1881,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "4": 640,
+              "6": 167,
+              "8": 1241
+            }
+          }
+        },
+        {
+          "name": "blue_wall",
+          "position": [
+            42.5,
+            20,
+            32
+          ],
+          "normal": [
+            -1,
+            0,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.169921875,
+            0.09855468749999992,
+            0.03738281249999997
+          ],
+          "isotropicStandardErrorRGB": [
+            0.021993627077622584,
+            0.012756303705021097,
+            0.004838597957076972
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.4365234375,
+            0.2531835937500005,
+            0.09603515624999967
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.03443593968726727,
+            0.01997284501861503,
+            0.0075759067311988075
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 58,
+              "diffuse": 1990,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 187,
+              "4": 1025,
+              "6": 58,
+              "8": 778
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 149,
+              "diffuse": 1899,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 683,
+              "6": 149,
+              "8": 1216
+            }
+          }
+        },
+        {
+          "name": "back_wall",
+          "position": [
+            32,
+            20,
+            21.5
+          ],
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "isotropicMeanRGB": [
+            0.205078125,
+            0.11894531249999986,
+            0.04511718749999993
+          ],
+          "isotropicStandardErrorRGB": [
+            0.024088984133119152,
+            0.013971610797209108,
+            0.005299576509286218
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.4130859375,
+            0.23958984375000045,
+            0.0908789062499997
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.03356921802846836,
+            0.019470146456511656,
+            0.007385227966263046
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 70,
+              "diffuse": 1978,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 245,
+              "4": 261,
+              "6": 70,
+              "8": 1472
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 141,
+              "diffuse": 1907,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 450,
+              "4": 467,
+              "6": 141,
+              "8": 990
+            }
+          }
+        },
+        {
+          "name": "under_panel",
+          "position": [
+            32,
+            30.5,
+            32
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            2.66015625,
+            1.5428906250000072,
+            0.5852343750000042
+          ],
+          "isotropicStandardErrorRGB": [
+            0.06586454133645724,
+            0.03820143397514432,
+            0.014490199094020656
+          ],
+          "cosineWeightedEOverPiRGB": [
+            5.9736328125,
+            3.464707031249826,
+            1.314199218750023
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.008769729331653224,
+            0.005086443012429153,
+            0.0019293404529633414
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 908,
+              "diffuse": 1140,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "2": 288,
+              "4": 285,
+              "6": 908,
+              "8": 567
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 2039,
+              "diffuse": 9,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "6": 2039,
+              "8": 9
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "window",
+      "description": "Closed white room with one side-window opening in the east wall; fixed sun (elev 45, azim 35) throws a patch on the floor. Samples contrast the sunlit patch against occluded floor.",
+      "camera": {
+        "position": [
+          22,
+          16,
+          30
+        ],
+        "yaw": 0,
+        "pitch": -0.05
+      },
+      "renderer": {
+        "sunElevationDeg": 45,
+        "sunAzimuthDeg": 35,
+        "sunIntensity": 3.2,
+        "dynamicOrbitingLight": false,
+        "exposure": 1,
+        "renderScale": 0.75,
+        "giBounces": 2,
+        "denoisePasses": 2,
+        "useWorldCache": true,
+        "worldCacheStrength": 1,
+        "maxCacheSamples": 48
+      },
+      "lighting": {
+        "sunDir": [
+          0.5792279653395692,
+          0.7071067811865475,
+          0.40557978767263886
+        ],
+        "sunIntensity": 3.2,
+        "sunEnabled": true,
+        "dynamicEnabled": false,
+        "lightPos": [
+          46,
+          15,
+          32
+        ],
+        "lightColor": [
+          0,
+          0,
+          0
+        ],
+        "time": 0
+      },
+      "gridSize": 64,
+      "eps": 0.032,
+      "samplePoints": [
+        {
+          "name": "floor_sun_patch",
+          "position": [
+            35,
+            9.5,
+            25
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.26078113130089203,
+            0.24275714260075448,
+            0.2074903782514073
+          ],
+          "isotropicStandardErrorRGB": [
+            0.006617339880870003,
+            0.00615723502910698,
+            0.005307914862101211
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.03888856445014799,
+            0.0370495086338599,
+            0.03944225753011913
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.0030368079993635805,
+            0.002897807722450479,
+            0.0033217452035662815
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 23,
+              "emissive": 0,
+              "diffuse": 2025,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2025,
+            "misses": 23,
+            "materialHits": {
+              "8": 2025
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 62,
+              "emissive": 0,
+              "diffuse": 1986,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 1986,
+            "misses": 62,
+            "materialHits": {
+              "8": 1986
+            }
+          }
+        },
+        {
+          "name": "floor_shade",
+          "position": [
+            24,
+            9.5,
+            38
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.00498156765000435,
+            0.006092627836087228,
+            0.008835611957175363
+          ],
+          "isotropicStandardErrorRGB": [
+            0.0008908772775333237,
+            0.0010941476280589234,
+            0.0016626271796579164
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.005765260552897267,
+            0.00789301205897495,
+            0.013086970414953733
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.000919496513659953,
+            0.0012547393258893543,
+            0.0020860865678755964
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 22,
+              "emissive": 0,
+              "diffuse": 2026,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2026,
+            "misses": 22,
+            "materialHits": {
+              "8": 2026
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 38,
+              "emissive": 0,
+              "diffuse": 2010,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2010,
+            "misses": 38,
+            "materialHits": {
+              "8": 2010
+            }
+          }
+        },
+        {
+          "name": "wall_below_window",
+          "position": [
+            42.5,
+            14,
+            30
+          ],
+          "normal": [
+            -1,
+            0,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.011030814317887272,
+            0.010248396093013874,
+            0.00862455761319465
+          ],
+          "isotropicStandardErrorRGB": [
+            0.0016820762356613561,
+            0.0015627661770853765,
+            0.001315148907975228
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.036699106341130376,
+            0.03409603019367813,
+            0.028693580353228082
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.003143671598458616,
+            0.0029206902408935266,
+            0.002457912538143685
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          }
+        },
+        {
+          "name": "west_wall_lit",
+          "position": [
+            21.5,
+            18,
+            30
+          ],
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.012269959466585545,
+            0.013468142146303182,
+            0.015578211843948217
+          ],
+          "isotropicStandardErrorRGB": [
+            0.0017465900897883707,
+            0.0019108709412219373,
+            0.0023019596156045328
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.03697431312089563,
+            0.04169021773110146,
+            0.05002235426884496
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.00295631622090017,
+            0.0033172635184880585,
+            0.004117436204251972
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 26,
+              "emissive": 0,
+              "diffuse": 2022,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2022,
+            "misses": 26,
+            "materialHits": {
+              "8": 2022
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 92,
+              "emissive": 0,
+              "diffuse": 1956,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 1956,
+            "misses": 92,
+            "materialHits": {
+              "8": 1956
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "emissive",
+      "description": "Dark sealed stone room, sun off: warm crystal floor cluster west, cyan cluster east. Floor samples sit at increasing distance from each cluster.",
+      "camera": {
+        "position": [
+          32,
+          16,
+          39
+        ],
+        "yaw": -1.5707963267948966,
+        "pitch": -0.05
+      },
+      "renderer": {
+        "sunElevationDeg": 45,
+        "sunAzimuthDeg": 35,
+        "sunIntensity": 0,
+        "dynamicOrbitingLight": false,
+        "exposure": 1,
+        "renderScale": 0.75,
+        "giBounces": 2,
+        "denoisePasses": 2,
+        "useWorldCache": true,
+        "worldCacheStrength": 1,
+        "maxCacheSamples": 48
+      },
+      "lighting": {
+        "sunDir": [
+          0.5792279653395692,
+          0.7071067811865475,
+          0.40557978767263886
+        ],
+        "sunIntensity": 0,
+        "sunEnabled": false,
+        "dynamicEnabled": false,
+        "lightPos": [
+          46,
+          15,
+          32
+        ],
+        "lightColor": [
+          0,
+          0,
+          0
+        ],
+        "time": 0
+      },
+      "gridSize": 64,
+      "eps": 0.032,
+      "samplePoints": [
+        {
+          "name": "near_warm_floor",
+          "position": [
+            28.5,
+            9.5,
+            30.5
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            1.0713037109375003,
+            0.6990039062500027,
+            0.3455761718750018
+          ],
+          "isotropicStandardErrorRGB": [
+            0.05018734124347805,
+            0.031475121316110584,
+            0.020002903251433137
+          ],
+          "cosineWeightedEOverPiRGB": [
+            1.5593798828125007,
+            0.9784765625000047,
+            0.4478417968750045
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.05765850468483897,
+            0.03513868392147693,
+            0.020382546535303348
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 400,
+              "diffuse": 1648,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 1648,
+              "6": 357,
+              "7": 43
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 565,
+              "diffuse": 1483,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 1483,
+              "6": 524,
+              "7": 41
+            }
+          }
+        },
+        {
+          "name": "mid_room_floor",
+          "position": [
+            32,
+            9.5,
+            32
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.3098535156250001,
+            0.3566796874999997,
+            0.31861328125000016
+          ],
+          "isotropicStandardErrorRGB": [
+            0.02693460887101773,
+            0.025269330839316807,
+            0.026323952100093605
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.3497363281250001,
+            0.39425781249999964,
+            0.34783203125000034
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.028607999899289388,
+            0.026388155688416196,
+            0.0273152822226153
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 184,
+              "diffuse": 1864,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 1864,
+              "6": 86,
+              "7": 98
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 204,
+              "diffuse": 1844,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 1844,
+              "6": 98,
+              "7": 106
+            }
+          }
+        },
+        {
+          "name": "near_cyan_floor",
+          "position": [
+            35.5,
+            9.5,
+            30.5
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.3164160156250002,
+            0.837207031250005,
+            0.9947265624999996
+          ],
+          "isotropicStandardErrorRGB": [
+            0.019439238182647527,
+            0.03781172830162646,
+            0.04628387820510555
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.4279833984375026,
+            1.207089843750012,
+            1.4511621093750007
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.0207522712029594,
+            0.043036375493958806,
+            0.05308108777747067
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 397,
+              "diffuse": 1651,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 1651,
+              "6": 35,
+              "7": 362
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 570,
+              "diffuse": 1478,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 1478,
+              "6": 39,
+              "7": 531
+            }
+          }
+        },
+        {
+          "name": "far_corner_floor",
+          "position": [
+            32,
+            9.5,
+            55.5
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.023461914062500002,
+            0.022636718749999996,
+            0.017939453125
+          ],
+          "isotropicStandardErrorRGB": [
+            0.007845893521826205,
+            0.006560497191190754,
+            0.006229896724684318
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.01171875,
+            0.006796874999999999,
+            0.002578125
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.0058536501574020195,
+            0.003395117091293171,
+            0.0012878030346284443
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 12,
+              "diffuse": 2036,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2036,
+              "6": 7,
+              "7": 5
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 4,
+              "diffuse": 2044,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2044,
+              "6": 4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "thinwall",
+      "description": "Two chambers split by a one-voxel wall (x=32) with a narrow doorway (y9..13, z30..31); skylight over the bright east chamber only, fixed sun (elev 75, azim 35), camera on the dark west side. Dark-side floor samples divided by bright_control give the leak ratio.",
+      "camera": {
+        "position": [
+          22,
+          15,
+          40
+        ],
+        "yaw": 0,
+        "pitch": -0.05
+      },
+      "renderer": {
+        "sunElevationDeg": 75,
+        "sunAzimuthDeg": 35,
+        "sunIntensity": 3.2,
+        "dynamicOrbitingLight": false,
+        "exposure": 1,
+        "renderScale": 0.75,
+        "giBounces": 2,
+        "denoisePasses": 2,
+        "useWorldCache": true,
+        "worldCacheStrength": 1,
+        "maxCacheSamples": 48
+      },
+      "lighting": {
+        "sunDir": [
+          0.21201214989665465,
+          0.9659258262890684,
+          0.14845250554968453
+        ],
+        "sunIntensity": 3.2,
+        "sunEnabled": true,
+        "dynamicEnabled": false,
+        "lightPos": [
+          46,
+          15,
+          32
+        ],
+        "lightColor": [
+          0,
+          0,
+          0
+        ],
+        "time": 0
+      },
+      "gridSize": 64,
+      "eps": 0.032,
+      "samplePoints": [
+        {
+          "name": "dark_center_floor",
+          "position": [
+            24,
+            9.5,
+            32
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.00006349742832013754,
+            0.000058993540962546394,
+            0.00004964612884007033
+          ],
+          "isotropicStandardErrorRGB": [
+            0.0000634819241254686,
+            0.00005897913648401094,
+            0.00004963400672321521
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0,
+            0,
+            0
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0,
+            0,
+            0
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          }
+        },
+        {
+          "name": "dark_divider_face",
+          "position": [
+            31.5,
+            11,
+            28
+          ],
+          "normal": [
+            -1,
+            0,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.0020657720019697603,
+            0.0019192463134579518,
+            0.0016151454582842635
+          ],
+          "isotropicStandardErrorRGB": [
+            0.0009227128993353031,
+            0.0008572646588010548,
+            0.0007214327366430903
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0,
+            0,
+            0
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0,
+            0,
+            0
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          }
+        },
+        {
+          "name": "dark_far_corner",
+          "position": [
+            18.5,
+            9.5,
+            22.5
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0,
+            0,
+            0
+          ],
+          "isotropicStandardErrorRGB": [
+            0,
+            0,
+            0
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0,
+            0,
+            0
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0,
+            0,
+            0
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "8": 2048
+            }
+          }
+        },
+        {
+          "name": "bright_control",
+          "position": [
+            35,
+            9.5,
+            30
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.4155483886788894,
+            0.38849293691569764,
+            0.3374107612746562
+          ],
+          "isotropicStandardErrorRGB": [
+            0.008495642431862464,
+            0.007880612945939081,
+            0.006751041736111126
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.11812686675645483,
+            0.11848862944473225,
+            0.14080482298287955
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.003077169540904032,
+            0.003130907372170176,
+            0.004694025031613393
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 66,
+              "emissive": 0,
+              "diffuse": 1982,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 1982,
+            "misses": 66,
+            "materialHits": {
+              "8": 1982
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 263,
+              "emissive": 0,
+              "diffuse": 1785,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 1785,
+            "misses": 263,
+            "materialHits": {
+              "8": 1785
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "dynlight",
+      "description": "Sealed neutral stone room with a central column, sun off, dynamicOrbitingLight on. The engine point light time-orbits, so samples are reproducible surface locations in the camera view, not fixed-light measurements.",
+      "camera": {
+        "position": [
+          32,
+          16,
+          41
+        ],
+        "yaw": -1.5707963267948966,
+        "pitch": -0.08
+      },
+      "renderer": {
+        "sunElevationDeg": 45,
+        "sunAzimuthDeg": 35,
+        "sunIntensity": 0,
+        "dynamicOrbitingLight": true,
+        "exposure": 1,
+        "renderScale": 0.75,
+        "giBounces": 2,
+        "denoisePasses": 2,
+        "useWorldCache": true,
+        "worldCacheStrength": 1,
+        "maxCacheSamples": 48
+      },
+      "lighting": {
+        "sunDir": [
+          0.5792279653395692,
+          0.7071067811865475,
+          0.40557978767263886
+        ],
+        "sunIntensity": 0,
+        "sunEnabled": false,
+        "dynamicEnabled": true,
+        "lightPos": [
+          46,
+          15,
+          32
+        ],
+        "lightColor": [
+          8,
+          5.2,
+          3
+        ],
+        "time": 0
+      },
+      "gridSize": 64,
+      "eps": 0.032,
+      "samplePoints": [
+        {
+          "name": "view_floor_center",
+          "position": [
+            32,
+            9.5,
+            37
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.025156820105972595,
+            0.01693593067848513,
+            0.010276111784359346
+          ],
+          "isotropicStandardErrorRGB": [
+            0.0020909293331969675,
+            0.0014076434975272428,
+            0.0008541072945871537
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.018508590245787333,
+            0.01246024736189613,
+            0.007560428604864026
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.0014350539167168046,
+            0.000966098797503991,
+            0.0005861938990160159
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2048
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2048
+            }
+          }
+        },
+        {
+          "name": "view_floor_left",
+          "position": [
+            27,
+            9.5,
+            37
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.009533324420338343,
+            0.006417970190120637,
+            0.003894192787772137
+          ],
+          "isotropicStandardErrorRGB": [
+            0.0009250012995032059,
+            0.0006227240891298364,
+            0.00037784651296671114
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.011726861263648806,
+            0.007894690529277883,
+            0.004790213417963689
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.0006981535964185653,
+            0.0004700069747317839,
+            0.00028518327710847624
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2048
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2048
+            }
+          }
+        },
+        {
+          "name": "view_floor_right",
+          "position": [
+            37,
+            9.5,
+            37
+          ],
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "isotropicMeanRGB": [
+            0.04682800493960091,
+            0.031525281896838474,
+            0.01912840380345303
+          ],
+          "isotropicStandardErrorRGB": [
+            0.001885900815920597,
+            0.0012696153707179715,
+            0.000770356806503279
+          ],
+          "cosineWeightedEOverPiRGB": [
+            0.04562540091119488,
+            0.030715671684857993,
+            0.018637161532921106
+          ],
+          "cosineWeightedStandardErrorRGB": [
+            0.0027160619227498523,
+            0.0018284916872798108,
+            0.00110946279433755
+          ],
+          "isotropicDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2048
+            }
+          },
+          "cosineDirections": {
+            "total": 2048,
+            "kinds": {
+              "miss": 0,
+              "emissive": 0,
+              "diffuse": 2048,
+              "metal-as-diffuse": 0,
+              "inside": 0
+            },
+            "hits": 2048,
+            "misses": 0,
+            "materialHits": {
+              "1": 2048
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
