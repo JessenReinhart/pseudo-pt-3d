@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="description" content="Real-time 3D voxel pseudo path tracing demo designed for older GPUs." />
+  <title>Pseudo Path Tracing 3D · Old GPU Turbo</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="gl-canvas" tabindex="0" aria-label="Real-time voxel pseudo path tracing viewport"></canvas>
+
+  <!-- Loading overlay: visible on first paint, faded out after warmup -->
+  <div id="loading-screen" role="status" aria-label="Loading Pseudo Path Tracing 3D">
+    <div class="loading-card glass">
+      <div class="loading-head">
+        <div class="loading-eyebrow"><span class="loading-dot" aria-hidden="true"></span><span>Old GPU Turbo</span></div>
+        <span class="loading-spinner" aria-hidden="true"></span>
+      </div>
+      <h1 class="loading-title">Pseudo Path Tracing 3D</h1>
+      <p class="loading-sub">Preparing the voxel path tracer</p>
+      <div id="loading-bar" role="progressbar" aria-label="Initialization progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div id="loading-bar-fill"></div>
+      </div>
+      <div class="loading-meta">
+        <span id="loading-status" aria-live="polite">Initializing WebGL2 context</span>
+        <span id="loading-pct">0%</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="hud">
+    <!-- Top-left telemetry pill -->
+    <div id="telemetry-pill" class="glass" aria-label="Renderer telemetry">
+      <span class="tel"><span class="tel-label">FPS</span><span class="tel-value" id="tel-fps">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">MS</span><span class="tel-value" id="tel-ms">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">RES</span><span class="tel-value" id="tel-res">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">ACCUM</span><span class="tel-value" id="tel-accum">--</span></span>
+      <span class="tel-sep" aria-hidden="true"></span>
+      <span class="tel"><span class="tel-label">WORLD CACHE:</span><span class="tel-value" id="tel-cache">--</span></span>
+    </div>
+
+    <!-- Top-right collapsible controls -->
+    <aside id="control-panel" class="glass" aria-label="Renderer controls">
+      <div id="panel-head">
+        <div id="panel-title">
+          <span class="dot" aria-hidden="true"></span>
+          <span>Pseudo-PT <span class="dim">/ controls</span></span>
+        </div>
+        <button id="panel-toggle" class="icon-btn" type="button" aria-expanded="true" aria-controls="panel-body" title="Collapse controls (C)">
+          <span aria-hidden="true">&#9662;</span>
+        </button>
+      </div>
+
+      <div id="panel-body">
+        <div class="section-label">Mode</div>
+        <div class="mode-row" role="group" aria-label="Game mode">
+          <button id="mode-btn-fps" class="mode-btn active" type="button" aria-pressed="true">Corridor FPS</button>
+          <button id="mode-btn-sandbox" class="mode-btn" type="button" aria-pressed="false">Courtyard Sandbox</button>
+        </div>
+
+        <div class="section-label">Quality &middot; Old GPU Turbo</div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-render-scale">Render Scale</label>
+            <output id="val-render-scale" for="ctrl-render-scale">0.75&times;</output>
+          </div>
+          <input id="ctrl-render-scale" class="slider" type="range" min="0.35" max="1" step="0.05" value="0.75" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-gi-bounces">GI Bounces</label>
+            <output id="val-gi-bounces" for="ctrl-gi-bounces">2</output>
+          </div>
+          <input id="ctrl-gi-bounces" class="slider" type="range" min="1" max="3" step="1" value="2" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-denoise-passes">À-Trous Denoise Passes</label>
+            <output id="val-denoise-passes" for="ctrl-denoise-passes">2</output>
+          </div>
+          <input id="ctrl-denoise-passes" class="slider" type="range" min="0" max="3" step="1" value="2" />
+        </div>
+
+        <label class="toggle-row" for="ctrl-temporal">
+          <span>Temporal Reprojection</span>
+          <input id="ctrl-temporal" class="switch-input" type="checkbox" checked />
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>
+
+        <label class="toggle-row" for="ctrl-dynamic-light">
+          <span>Dynamic Orbiting Light</span>
+          <input id="ctrl-dynamic-light" class="switch-input" type="checkbox" checked />
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>
+
+        <div class="section-label">World Cache</div>
+        <label class="toggle-row" for="ctrl-world-cache">
+          <span>Semi-Baked World Cache</span>
+          <input id="ctrl-world-cache" class="switch-input" type="checkbox" checked />
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>
+        <div class="control">
+          <div class="row"><label for="ctrl-cache-strength">World Cache Strength</label><output id="val-cache-strength" for="ctrl-cache-strength">1.00</output></div>
+          <input id="ctrl-cache-strength" class="slider" type="range" min="0" max="2" step="0.05" value="1" />
+        </div>
+        <div class="control">
+          <div class="row"><label for="ctrl-cache-samples">Max Cache Samples</label><output id="val-cache-samples" for="ctrl-cache-samples">48</output></div>
+          <input id="ctrl-cache-samples" class="slider" type="range" min="16" max="96" step="1" value="48" />
+        </div>
+        <button id="btn-rebake-cache" type="button">Re-bake Cache (R)</button>
+
+        <div class="section-label">Lighting &amp; Exposure</div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-sun-elevation">Sun Elevation</label>
+            <output id="val-sun-elevation" for="ctrl-sun-elevation">45&deg;</output>
+          </div>
+          <input id="ctrl-sun-elevation" class="slider" type="range" min="5" max="90" step="1" value="45" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-sun-azimuth">Sun Azimuth</label>
+            <output id="val-sun-azimuth" for="ctrl-sun-azimuth">35&deg;</output>
+          </div>
+          <input id="ctrl-sun-azimuth" class="slider" type="range" min="0" max="360" step="1" value="35" />
+        </div>
+
+        <div class="control">
+          <div class="row">
+            <label for="ctrl-exposure">Exposure</label>
+            <output id="val-exposure" for="ctrl-exposure">1.00</output>
+          </div>
+          <input id="ctrl-exposure" class="slider" type="range" min="0.4" max="2" step="0.01" value="1" />
+        </div>
+
+        <div class="section-label">Debug</div>
+
+        <div class="control">
+          <select id="ctrl-debug-view" class="select" aria-label="Debug view">
+            <option value="0" selected>0: Full Pseudo-PT</option>
+            <option value="1">1: Raw 1-SPP</option>
+            <option value="2">2: Irradiance Only</option>
+            <option value="3">3: Normals</option>
+            <option value="4">4: Depth</option>
+            <option value="5">5: DDA Steps Heatmap</option>
+            <option value="6">6: Split Screen (Raw | Denoised)</option>
+            <option value="7">7: World Cache Only</option>
+            <option value="8">8: Cache Convergence Heatmap</option>
+          </select>
+        </div>
+
+        <div id="row-split" class="control is-hidden">
+          <div class="row">
+            <label for="ctrl-split">Split Position</label>
+            <output id="val-split" for="ctrl-split">50%</output>
+          </div>
+          <input id="ctrl-split" class="slider" type="range" min="0" max="1" step="0.01" value="0.5" />
+        </div>
+
+        <button id="btn-reset-scene" type="button">Reset Scene</button>
+      </div>
+    </aside>
+
+    <!-- Center crosshair -->
+    <div id="crosshair" aria-hidden="true"><span></span><i class="hm hm-nw"></i><i class="hm hm-ne"></i><i class="hm hm-sw"></i><i class="hm hm-se"></i></div>
+
+    <!-- Corridor FPS HUD (hidden in Courtyard mode) -->
+    <div id="fps-hud" hidden>
+      <div id="fps-top-strip" class="glass" aria-label="Match status">
+        <span class="fps-stat"><span class="fps-label">WAVE</span><span class="fps-value" id="hud-wave">1</span></span>
+        <span class="fps-sep" aria-hidden="true"></span>
+        <span class="fps-stat"><span class="fps-label">SCORE</span><span class="fps-value" id="hud-score">0</span></span>
+        <span class="fps-sep" aria-hidden="true"></span>
+        <span class="fps-stat"><span class="fps-label">TARGETS</span><span class="fps-value" id="hud-targets">0</span></span>
+      </div>
+
+      <div id="hud-health" class="glass" aria-label="Player health">
+        <div class="hud-hp-row"><span class="fps-label">HP</span><span class="fps-value" id="hud-hp-num">100</span></div>
+        <div class="hud-hp-bar"><div id="hud-hp-fill"></div></div>
+      </div>
+
+      <div id="hud-weapon" class="glass" aria-label="Active weapon">
+        <div id="hud-weapon-name">AK-47</div>
+        <div class="hud-ammo-row"><span id="hud-ammo">30</span><span class="hud-ammo-sep"> / </span><span id="hud-reserve">120</span></div>
+        <div class="hud-reload-bar"><div id="hud-reload-fill"></div></div>
+        <div id="hud-weapon-pills" aria-label="Weapons">
+          <button type="button" class="wpill active" data-weapon="ak47">1 AK-47</button>
+          <button type="button" class="wpill" data-weapon="m4a1">2 M4A1</button>
+          <button type="button" class="wpill" data-weapon="mp5">3 MP5</button>
+          <button type="button" class="wpill" data-weapon="deagle">4 DEAGLE</button>
+          <button type="button" class="wpill" data-weapon="knife">5 KNIFE</button>
+        </div>
+      </div>
+
+      <button id="hud-click-to-play" type="button">Click to play &middot; WASD + mouse</button>
+
+      <div id="damage-vignette" aria-hidden="true"></div>
+
+      <div id="game-over-overlay" hidden>
+        <div class="go-card glass" role="dialog" aria-label="Game over">
+          <h2 id="go-title">K.I.A.</h2>
+          <p class="go-sub">The corridor wins this time.</p>
+          <div class="go-stats">
+            <span>WAVE <strong id="go-wave">1</strong></span>
+            <span>KILLS <strong id="go-kills">0</strong></span>
+            <span>SCORE <strong id="go-score">0</strong></span>
+          </div>
+          <button id="go-btn-again" type="button">Play Again</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom-center hotbar + controls hint -->
+    <div id="bottom-hud">
+      <div id="hotbar" role="toolbar" aria-label="Voxel material hotbar"></div>
+      <div id="controls-hint">
+        <span><kbd>WASD</kbd> move</span>
+        <span id="hint-fly"><kbd>Space</kbd>/<kbd>Shift</kbd> fly</span>
+        <span id="hint-fps" hidden><kbd>Shift</kbd> sprint <kbd>Space</kbd> jump <kbd>Ctrl</kbd> crouch <kbd>LMB</kbd> fire <kbd>R</kbd> reload <kbd>1-5</kbd> weapons <kbd>M</kbd> mute</span>
+        <span><kbd>Drag</kbd> / <kbd>2&times;click</kbd> / <kbd>L</kbd> look</span>
+        <span id="hint-edit"><kbd>LMB</kbd>/<kbd>F</kbd> break</span>
+        <span id="hint-place"><kbd>RMB</kbd>/<kbd>G</kbd> place</span>
+        <span id="hint-material"><kbd>1–8</kbd> material</span>
+        <span id="hint-rebake"><kbd>R</kbd> re-bake cache</span>
+        <span id="hint-rebake-fps" hidden><kbd>B</kbd> re-bake cache</span>
+        <span><kbd>C</kbd> panel</span>
+        <span><kbd>H</kbd> hide HUD</span>
+      </div>
+    </div>
+
+    <div id="hud-hidden-chip" class="glass"><kbd>H</kbd> show HUD</div>
+  </div>
+
+  <!-- Fatal error overlay (WebGL2 / init failures) -->
+  <div id="error-banner" hidden role="alert">
+    <div class="error-card glass">
+      <h1 id="error-title">WebGL2 unavailable</h1>
+      <p id="error-message"></p>
+      <p id="error-hint" class="dim"></p>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

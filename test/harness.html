@@ -12,7 +12,7 @@
          useWorldCache, worldCacheStrength, maxCacheSamples, exposure,
          sunElevationDeg, sunAzimuthDeg, sunIntensity, dynamicOrbitingLight
     3. This page embeds the real app in an iframe:
-         <iframe id="app-frame" src="../index.html?harness=1&<same query>">
+         <iframe id="app-frame" src="../game.html?harness=1&<same query>">
     4. The app frame publishes window.__PSEUDO_PT_HARNESS__ once the world,
        camera, engine and the first render-loop tick are ready.
 
@@ -76,7 +76,7 @@
   </style>
 </head>
 <body>
-  <iframe id="app-frame" title="Pseudo-PT harness app frame" src="../index.html?harness=1" allow="autoplay; fullscreen"></iframe>
+  <iframe id="app-frame" title="Pseudo-PT harness app frame" src="../game.html?harness=1" allow="autoplay; fullscreen"></iframe>
   <script>
     (function () {
       // Forward every query parameter (scene, frames, seed, render settings)
@@ -93,7 +93,7 @@
 
       // Preserve the original parameter order for stable capture URLs.
       var query = params.toString();
-      var url = new URL('../index.html', window.location.href);
+      var url = new URL('../game.html', window.location.href);
       url.search = query ? '?' + query : '';
       frame.src = url.href;
 

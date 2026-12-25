@@ -7,7 +7,7 @@
 //                        leaves the loop paused. Without preview=1 nothing is
 //                        rendered until a capture controller steps the API.
 //
-// Checks: query passthrough, same-origin harness=1 iframe, ready=true,
+// Checks: query passthrough, same-origin game.html?harness=1 iframe, ready=true,
 // scene=cornell, preview advances frameIndex and produces non-empty canvas
 // pixels, and the plain capture route stays paused at frameIndex 0.
 //
@@ -89,9 +89,9 @@ async function main() {
     const frameEl = await preview.page.waitForSelector('iframe#app-frame');
     assert(frameEl, 'wrapper iframe#app-frame missing');
     const appFrame = preview.page.frames().find((f) => f.url().includes('harness=1'));
-    assert(appFrame, 'no same-origin index.html?harness=1 frame');
+    assert(appFrame, 'no same-origin game.html?harness=1 frame');
     const appUrl = new URL(appFrame.url());
-    assert(appUrl.pathname.endsWith('/index.html'), `iframe path ${appUrl.pathname}`);
+    assert(appUrl.pathname.endsWith('/game.html'), `iframe path ${appUrl.pathname}`);
     assert(appUrl.origin === new URL(baseUrl).origin, 'iframe is not same-origin');
     for (const [k, v] of [['harness', '1'], ['preview', '1'], ['scene', 'cornell'], ['frames', '6'], ['renderScale', '0.35'], ['maxCacheSamples', '8']]) {
       assert(appUrl.searchParams.get(k) === v, `iframe query missing ${k}=${v} (got ${appUrl.search})`);

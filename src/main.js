@@ -6,7 +6,7 @@ import { FpsGame, WEAPON_ORDER } from './fps.js';
 import { SoundEngine } from './audio.js';
 
 /**
- * Harness mode: `index.html?harness=1` boots a deterministic reference-scene
+ * Harness mode: `game.html?harness=1` boots a deterministic reference-scene
  * renderer driven by the capture tool (test/harness.html). Detected only from
  * the `harness=1` query param; anything else is a normal app boot.
  *

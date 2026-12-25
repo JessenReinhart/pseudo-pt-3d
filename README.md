@@ -12,10 +12,15 @@ suite or benchmarks.
 work. It is a planning document: it describes shipped behaviour only where it
 is labelled **Confirmed**.
 
+## Entry points
+
+The site root (`/`) is the **Renderer Lab**: a scene gallery for the five deterministic reference tests. Choose a scene to open its standalone preview, or compare the same scene at 16, 64, and 128 accumulated frames. The preview budget is not a convergence guarantee.
+
+The original gameplay experience remains available at [`/game.html`](./game.html). It boots **Corridor FPS** by default; **Courtyard Sandbox** is available from its control panel. The standalone test harness is at `/test/harness.html` and remains capture-paused unless `preview=1` is set.
+
 ## Modes
 
-The default boot mode is **Corridor FPS**. A second mode, **Courtyard
-Sandbox**, is available from the control panel.
+The legacy gameplay page (`/game.html`) boots **Corridor FPS** by default. A second mode, **Courtyard Sandbox**, is available from the control panel.
 
 | Mode | Camera | Scene | Systems |
 |---|---|---|---|
@@ -196,8 +201,10 @@ Requirements:
 ## Project layout
 
 ```
-index.html            Canvas, control panel, FPS HUD, loading and error overlays
-styles.css            HUD styling, no external fonts or CDN
+index.html            Renderer Lab landing page and reference-scene gallery
+lab.css               Renderer Lab responsive layout and visual styling
+game.html             Original WebGL app, legacy FPS and Courtyard modes
+styles.css            Legacy gameplay HUD and renderer control styling
 run.bat               Windows launcher for the static server
 src/main.js           Boot, mode switching, frame loop, FPS HUD wiring
 src/engine.js         WebGL2 engine: render targets, voxel upload, cache, pass order
@@ -218,10 +225,13 @@ shaders/              GLSL ES 3.00 passes
 asset/models/         Weapon .mdl files (5 are used by src/fps.js)
 asset/sound/weapons/  Weapon fire, reload, and draw sounds
 asset/textures/       Three material textures for the corridor mode
+asset/previews/       Static screenshots of the five renderer reference scenes
 test/harness.html     Same-origin deterministic render harness wrapper
 tools/reference-gi.mjs  CPU first-bounce angular-integral reference
 tools/capture-baseline.mjs  Playwright canvas capture + JSON manifest tool
+tools/capture-scene-previews.mjs  Regenerate Renderer Lab scene thumbnails
 tools/test-reference-gi.mjs  CPU estimator and scene tests
+tools/test-renderer-lab.mjs  Renderer Lab, legacy route, and harness smoke tests
 docs/RENDERING_ROADMAP.md  Staged rendering research roadmap
 docs/RADIOMETRY.md    Phase 0 measurements, interpretation, and open items
 docs/baseline/        CPU reference JSON and SwiftShader baseline PNGs/manifests
@@ -305,4 +315,4 @@ This repository is a static browser app: there is no build step or server-side r
 - Output Directory: `.`
 - Install Command: leave empty
 
-Vercel serves `index.html` at `/` and the deterministic renderer harness at `/test/harness.html`. The app loads its ES modules, GLSL shaders, textures, models, and audio directly from the repository paths. `vercel.json` adds basic response security headers; it does not change the renderer or require a build. Every push to the connected production branch can trigger a new deployment, while other branches receive preview deployments.
+Vercel serves the Renderer Lab landing page (`index.html`) at `/`, the legacy FPS/Courtyard app (`game.html`) at `/game.html`, and the deterministic renderer harness at `/test/harness.html`. The harness embeds `game.html?harness=1` so it can use the same renderer without starting gameplay. The app loads its ES modules, GLSL shaders, textures, models, and audio directly from the repository paths. `vercel.json` adds basic response security headers; it does not change the renderer or require a build. Every push to the connected production branch can trigger a new deployment, while other branches receive preview deployments.
