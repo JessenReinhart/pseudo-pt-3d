@@ -281,11 +281,11 @@ HitInfo traceGrid(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
   return h;
 }
 
-// Inline boolean occlusion loop (no HitInfo copy, same 2-level leap).
-// Returns 1.0 occluded, 0.0 clear, -1.0 when the step budget was exhausted
-// before reaching the light. Callers fall back to the full budget on -1.0
-// instead of treating exhaustion as a clear ray (which leaked light through
-// walls for distant point lights).
+// Inline occlusion loop (no HitInfo copy, same 2-level leap).
+// Returns 1.0 occluded, 0.0 resolved clear (grid exited or maxDist passed),
+// -1.0 only when the loop budget ran out while the ray was still in bounds and
+// before maxDist. Callers must retry at full budget on -1.0 and fail closed if
+// it is still unresolved; treating -1.0 as clear leaks light through walls.
 float isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
   vec3 cellSize = vec3(cellSizeF());
   vec3 invD = vec3(invAxis(rd.x), invAxis(rd.y), invAxis(rd.z));
@@ -315,10 +315,13 @@ float isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
 
   int stepLimit = maxSteps < 1 ? 1 : (maxSteps > MAX_DDA_STEPS ? MAX_DDA_STEPS : maxSteps);
   for (int i = 0; i < MAX_DDA_STEPS; i++) {
-    if (i >= stepLimit) break;
-    if (any(lessThan(cell, ivec3(0))) || any(greaterThan(cell, GRID_HI))) break;
-
+    // Resolve exits first, then inspect the current cell before the budget.
+    // A blocker reached on the final allowed step is still a definite hit.
+    if (any(lessThan(cell, ivec3(0))) || any(greaterThan(cell, GRID_HI))) return 0.0;
+    if (t >= tExit || t >= maxDist) return 0.0;
     if (texelFetch(uVoxelGrid, cell, 0).r != 0u) return 1.0;
+    // Still in bounds, before maxDist, and not a blocker: genuinely unresolved.
+    if (i >= stepLimit) return -1.0;
 
     ivec3 occCell = cell >> 2;
     if (texelFetch(uOccupancyGrid, occCell, 0).r == 0u) {
@@ -344,7 +347,7 @@ float isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
         axis = 2;
         tLeap = tm.z;
       }
-      if (tLeap > tExit || tLeap > maxDist) break;
+      if (tLeap >= tExit || tLeap >= maxDist) return 0.0;
 
       ivec3 macroHi = macroLo + ivec3(3);
       vec3 pNew = ro + rd * tLeap;
@@ -356,7 +359,7 @@ float isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
       } else {
         newCell.z = stepDir.z > 0 ? macroLo.z + 4 : macroLo.z - 1;
       }
-      if (any(lessThan(newCell, ivec3(0))) || any(greaterThan(newCell, GRID_HI))) break;
+      if (any(lessThan(newCell, ivec3(0))) || any(greaterThan(newCell, GRID_HI))) return 0.0;
 
       t = tLeap;
       cell = newCell;
@@ -378,9 +381,23 @@ float isOccluded(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
       tMax.z += tDelta.z;
     }
 
-    if (t > tExit || t > maxDist) break;
+    if (t >= tExit || t >= maxDist) return 0.0;
   }
-  return -1.0; // budget exhausted: caller retries at full budget
+
+  // Also resolve the final cell if the hard implementation ceiling is hit.
+  if (any(lessThan(cell, ivec3(0))) || any(greaterThan(cell, GRID_HI))) return 0.0;
+  if (t >= tExit || t >= maxDist) return 0.0;
+  if (texelFetch(uVoxelGrid, cell, 0).r != 0u) return 1.0;
+  return -1.0; // loop cap reached before resolution: caller retries at full budget
+}
+
+// Shared direct-light visibility policy. Retries an unresolved trace once at
+// MAX_DDA_STEPS and fails closed: -1.0 after retry counts as shadowed.
+// Returns 1.0 visible, 0.0 blocked or unresolved.
+float shadowVisibility(vec3 ro, vec3 rd, float maxDist, int maxSteps) {
+  float occ = isOccluded(ro, rd, maxDist, maxSteps);
+  if (occ < 0.0) occ = isOccluded(ro, rd, maxDist, MAX_DDA_STEPS);
+  return (occ >= 0.0 && occ < 0.5) ? 1.0 : 0.0;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,12 +621,14 @@ vec3 evalDirectLight(vec3 p, vec3 n, int sunSteps) {
   vec3 result = vec3(0.0);
   float eps = sceneEps();
 
-  // Soft sun: jitter direction within a small cone, then shadow ray.
-  vec3 L = sampleSunDir();
-  float ndl = dot(n, L);
-  if (ndl > 0.0) {
-    if (isOccluded(p + n * eps, L, 1e9, sunSteps) < 0.5) {
-      result += vec3(1.0, 0.94, 0.82) * uSunIntensity * INV_PI * ndl;
+  // Soft sun: skip all sun visibility work when the sun is off.
+  if (uSunIntensity > 0.0) {
+    vec3 L = sampleSunDir();
+    float ndl = dot(n, L);
+    if (ndl > 0.0) {
+      if (shadowVisibility(p + n * eps, L, 1e9, sunSteps) > 0.5) {
+        result += vec3(1.0, 0.94, 0.82) * uSunIntensity * INV_PI * ndl;
+      }
     }
   }
 
@@ -626,16 +645,12 @@ vec3 evalDirectLight(vec3 p, vec3 n, int sunSteps) {
         if (atten * dndl > 0.004) {
           float maxDist = dist - eps * 2.0;
           if (maxDist > 0.0) {
-            // Cap 160 (was 96), matching the full grid diagonal budget.
-            int shadowSteps = int(dist / cellSizeF() * 1.5) + 8;
+            // Fast-path cap 160; unresolved rays retry with MAX_DDA_STEPS.
+            // 1.8 covers the worst-case sqrt(3) diagonal crossing rate, so a
+            // normal clear ray resolves in one trace.
+            int shadowSteps = int(dist / cellSizeF() * 1.8) + 8;
             shadowSteps = shadowSteps > SHADOW_STEPS ? SHADOW_STEPS : shadowSteps;
-            float occ = isOccluded(p + n * eps, dl, maxDist, shadowSteps);
-            if (occ < 0.0) {
-              // Budget exhausted without resolution: retry at full budget
-              // rather than falsely reporting clear (light leak behind walls).
-              occ = isOccluded(p + n * eps, dl, maxDist, SHADOW_STEPS);
-            }
-            if (occ < 0.5) {
+            if (shadowVisibility(p + n * eps, dl, maxDist, shadowSteps) > 0.5) {
               result += uDynamicLightColor * atten * INV_PI * dndl;
             }
           }
@@ -662,11 +677,7 @@ vec3 evalMetalDynamicGlint(vec3 p, vec3 n, vec3 viewDir) {
       float glint = pow(sd, 48.0);
       if (glint > 0.001) {
         float maxDist = dist - eps * 2.0;
-        float occ = isOccluded(p + n * eps, dl, maxDist, SHADOW_STEPS);
-        if (occ < 0.0) {
-          occ = isOccluded(p + n * eps, dl, maxDist, SHADOW_STEPS);
-        }
-        if (maxDist > 0.0 && occ < 0.5) {
+        if (maxDist > 0.0 && shadowVisibility(p + n * eps, dl, maxDist, SHADOW_STEPS) > 0.5) {
           float atten = 1.0 / (0.5 + d2 * 0.12);
           result += uDynamicLightColor * atten * glint * 0.6;
         }
