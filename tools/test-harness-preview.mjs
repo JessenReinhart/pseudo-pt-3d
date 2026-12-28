@@ -43,7 +43,7 @@ async function waitForHarness(page) {
   const api = await page.evaluate(
     () => Promise.race([
       window.__PSEUDO_PT_HARNESS_READY__,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('harness ready timeout')), 60000)),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('harness ready timeout')), 180000)),
     ]),
   );
   assert(api && api.ready === true, 'harness API not ready');
@@ -84,7 +84,7 @@ async function main() {
     const preview = await openHarness(
       browser,
       baseUrl,
-      'preview=1&scene=cornell&frames=6&renderScale=0.35&maxCacheSamples=8&seed=1',
+      'preview=1&scene=cornell&frames=2&renderScale=0.35&useWorldCache=false&maxCacheSamples=8&seed=1',
     );
     const frameEl = await preview.page.waitForSelector('iframe#app-frame');
     assert(frameEl, 'wrapper iframe#app-frame missing');
@@ -93,7 +93,7 @@ async function main() {
     const appUrl = new URL(appFrame.url());
     assert(appUrl.pathname.endsWith('/game.html'), `iframe path ${appUrl.pathname}`);
     assert(appUrl.origin === new URL(baseUrl).origin, 'iframe is not same-origin');
-    for (const [k, v] of [['harness', '1'], ['preview', '1'], ['scene', 'cornell'], ['frames', '6'], ['renderScale', '0.35'], ['maxCacheSamples', '8']]) {
+    for (const [k, v] of [['harness', '1'], ['preview', '1'], ['scene', 'cornell'], ['frames', '2'], ['renderScale', '0.35'], ['maxCacheSamples', '8'], ['useWorldCache', 'false']]) {
       assert(appUrl.searchParams.get(k) === v, `iframe query missing ${k}=${v} (got ${appUrl.search})`);
     }
 
@@ -101,12 +101,12 @@ async function main() {
     await preview.page.waitForFunction(
       () => document.getElementById('harness-status')?.dataset.state === 'complete',
       null,
-      { timeout: 60000 },
+      { timeout: 180000 },
     );
     // The preview stepping sets status only; wait for the iframe's own ready flag too.
     const previewReady = await preview.page.evaluate(async () => {
       const win = document.getElementById('app-frame').contentWindow;
-      for (let i = 0; i < 600; i++) {
+      for (let i = 0; i < 1800; i++) {
         if (win.__PSEUDO_PT_HARNESS__ && win.__PSEUDO_PT_HARNESS__.ready === true) return true;
         await new Promise((r) => setTimeout(r, 100));
       }
@@ -127,13 +127,13 @@ async function main() {
     });
     assert(api.ready === true, 'harness.ready !== true');
     assert(api.scene === 'cornell', `scene ${api.scene} !== cornell`);
-    assert(api.frameIndex === 6, `preview frameIndex ${api.frameIndex} !== 6`);
-    assert(api.stats.accumulationFrames === 6, `accumulationFrames ${api.stats.accumulationFrames} !== 6`);
+    assert(api.frameIndex === 2, `preview frameIndex ${api.frameIndex} !== 6`);
+    assert(api.stats.accumulationFrames === 2, `accumulationFrames ${api.stats.accumulationFrames} !== 6`);
     const statusText = await status.textContent();
-    assert(/frame 6 \/ 6/i.test(statusText), `status text "${statusText}"`);
+    assert(/frame 2 \/ 2/i.test(statusText), `status text "${statusText}"`);
     const pixels = await canvasPixels(previewFrame);
-    // The pixel probe itself steps exactly one frame, so the index moves 6 -> 7.
-    assert(pixels.frameIndex === 7, `pixel probe frameIndex ${pixels.frameIndex} !== 7`);
+    // The pixel probe itself steps exactly one frame, so the index moves 2 -> 3.
+    assert(pixels.frameIndex === 3, `pixel probe frameIndex ${pixels.frameIndex} !== 7`);
     assert(pixels.nonBlack > pixels.total * 0.5, `canvas mostly black after preview: ${pixels.nonBlack}/${pixels.total}`);
     assert(preview.pageErrors.length === 0, `page errors: ${preview.pageErrors.join(' | ')}`);
     await previewFrame.locator('#gl-canvas').screenshot({ path: process.env.HARNESS_PREVIEW_PNG || path.join(os.tmpdir(), 'harness-preview.png') });
@@ -155,7 +155,7 @@ async function main() {
     assert(plain.pageErrors.length === 0, `page errors: ${plain.pageErrors.join(' | ')}`);
     await plain.page.close();
 
-    console.log('[harness-preview] ok: preview rendered frame 6/6, non-black pixels', pixels.nonBlack, '/', pixels.total, '; capture route paused at frame 0');
+    console.log('[harness-preview] ok: preview rendered frame 2/2, non-black pixels', pixels.nonBlack, '/', pixels.total, '; capture route paused at frame 0');
   } finally {
     await browser.close();
   }

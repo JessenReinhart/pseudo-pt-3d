@@ -291,8 +291,11 @@ HitInfo traceGrid(vec3 ro, vec3 rd, int maxSteps, bool escapeSolid) {
   return h;
 }
 
-// Inline boolean occlusion loop (no HitInfo copy, same 2-level leap).
-bool isOccluded(vec3 ro, vec3 rd, int maxSteps) {
+// Inline occlusion loop (no HitInfo copy, same 2-level leap). Same tri-state
+// contract as pathtrace.frag: 1.0 occluded, 0.0 resolved clear (grid exited),
+// -1.0 only when the step budget ran out while still inside the grid. Callers
+// must retry at MAX_DDA_STEPS on -1.0 and fail closed if still unresolved.
+float isOccluded(vec3 ro, vec3 rd, int maxSteps) {
   vec3 cellSize = uGridSize / 64.0;
   vec3 gp = ro / cellSize;
   ivec3 cell = ivec3(floor(gp));
@@ -313,7 +316,11 @@ bool isOccluded(vec3 ro, vec3 rd, int maxSteps) {
 
   int limit = maxSteps < 1 ? 1 : (maxSteps > MAX_DDA_STEPS ? MAX_DDA_STEPS : maxSteps);
   for (int i = 0; i < MAX_DDA_STEPS; i++) {
-    if (i >= limit) break;
+    // Resolve exits first, then inspect the current cell before the budget.
+    // A blocker reached on the final allowed step is still a definite hit.
+    if (!inGrid64(cell)) return 0.0;
+    if (voxelAt(cell) != 0u) return 1.0;
+    if (i >= limit) return -1.0;
 
     bool leapt = false;
     if (inGrid64(cell) && voxelAt(cell) == 0u) {
@@ -351,7 +358,7 @@ bool isOccluded(vec3 ro, vec3 rd, int maxSteps) {
         } else {
           newCell.z = stepDir.z > 0 ? macroLo.z + 4 : macroLo.z - 1;
         }
-        if (!inGrid64(newCell)) return false;
+        if (!inGrid64(newCell)) return 0.0;
         t = tLeap;
         cell = newCell;
         tMax = gridTMaxCache(ro, cell, stepDir, cellSize, invD);
@@ -375,10 +382,21 @@ bool isOccluded(vec3 ro, vec3 rd, int maxSteps) {
       }
     }
 
-    if (!inGrid64(cell)) return false;
-    if (texelFetch(uVoxelGrid, cell, 0).r != 0u) return true;
+    if (!inGrid64(cell)) return 0.0;
   }
-  return false;
+
+  // Resolve the final cell if the hard implementation ceiling is hit.
+  if (!inGrid64(cell)) return 0.0;
+  if (voxelAt(cell) != 0u) return 1.0;
+  return -1.0;
+}
+
+// Shared sun-visibility policy. Retries an unresolved trace once at
+// MAX_DDA_STEPS and fails closed: still-unresolved counts as shadowed.
+float sunVisible(vec3 ro, vec3 rd, int maxSteps) {
+  float occ = isOccluded(ro, rd, maxSteps);
+  if (occ < 0.0) occ = isOccluded(ro, rd, MAX_DDA_STEPS);
+  return (occ >= 0.0 && occ < 0.5) ? 1.0 : 0.0;
 }
 
 vec3 sanitizeClamp(vec3 v, float cap) {
@@ -409,12 +427,13 @@ vec3 traceRadiance(vec3 ro, vec3 rd, int radSteps, int shadowSteps, bool useFeed
   vec3 n = normalize(h.normal);
   vec3 albedo = matAlbedo(h.mat);
 
-  // Direct Sun NEE (1 shadow ray, step budget supplied by caller).
+  // Direct Sun NEE (1 shadow ray, step budget supplied by caller). Skipped
+  // entirely when the sun is off so no visibility work is wasted.
   vec3 directDemod = vec3(0.0);
   vec3 L = normalize(uSunDir);
   float ndl = dot(n, L);
-  if (ndl > 0.0) {
-    if (!isOccluded(hp + n * epsOff, L, shadowSteps)) {
+  if (uSunIntensity > 0.0 && ndl > 0.0) {
+    if (sunVisible(hp + n * epsOff, L, shadowSteps) > 0.5) {
       directDemod += vec3(1.0, 0.94, 0.82) * uSunIntensity * INV_PI * ndl;
     }
   }
