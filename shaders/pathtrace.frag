@@ -56,10 +56,13 @@ const float SUN_ANGLE = 0.035; // angular radius of jittered sun disk (radians)
 const int MAX_DDA_STEPS = 256; // 64+64+64 cell crossings covers full diagonal
 const int PRIMARY_STEPS = 160; // primary camera rays
 const int BOUNCE_STEPS = 96;   // indirect GI rays
-const int SHADOW_STEPS = 160;  // shadow rays: covers full grid diagonal
+const int SHADOW_STEPS = 160;  // point-light / glint shadow rays
+const int SUN_SHADOW_STEPS = 192; // 64^3 grid diagonal: 189 crossings + start cell
 const int FG_STEPS = 22;       // short-range final gather into frozen world cache
-const int SUN_PRIMARY_STEPS = 72;
-const int SUN_SECONDARY_STEPS = 48;
+// Sun rays travel to the edge of the full grid. Give them a complete budget
+// up front instead of repeatedly tracing 72/48 steps and then retrying 256.
+const int SUN_PRIMARY_STEPS = SUN_SHADOW_STEPS;
+const int SUN_SECONDARY_STEPS = SUN_SHADOW_STEPS;
 const ivec3 GRID_HI = ivec3(63);
 
 // R2 low-discrepancy sequence constants.

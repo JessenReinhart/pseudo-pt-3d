@@ -13,7 +13,7 @@
 //   - 2-level DDA using the 16x16x16 uOccupancyGrid (4x4x4 macro cells).
 //   - Per-probe ray throttling driven by prev.a: 4 rays while young,
 //     2 rays while maturing, 1 ray once mature.
-//   - Radiance / sun-shadow step budgets shrink once prev.a >= 4.
+//   - Radiance step budgets shrink as probes mature; sun shadows keep a full-grid budget.
 //   - Previous-cache feedback is skipped while prev.a < 2.
 precision highp float;
 precision highp int;
@@ -34,7 +34,8 @@ layout(location = 0) out vec4 oCache;
 const float PI = 3.141592653589793;
 const float INV_PI = 0.3183098861837907;
 const float MAX_CACHE_RADIANCE = 3.5;
-const int MAX_DDA_STEPS = 256; // 64+64+64 cell crossings covers full diagonal
+const int MAX_DDA_STEPS = 256; // hard safety ceiling for defensive retries
+const int SUN_SHADOW_STEPS = 192; // full 64^3 diagonal: 189 crossings + start cell
 // Bake-stamp tolerance: uCacheSunDir is stored per probe; a mismatch beyond
 // this dot product means the sun moved and the whole tile re-bakes.
 const float SUN_STAMP_MATCH = 0.9995;
@@ -511,12 +512,13 @@ void main() {
   gSeed = wangHash(
     uint(px.x) + uint(px.y) * 65537u + uint(frame) * 26699u + 7919u);
 
-  // Per-probe throttling driven by accumulated sample count: young probes get
-  // 4 rays, maturing probes 2, mature probes 1. Step budgets shrink once the
-  // probe has a usable estimate (prev.a >= 4).
+  // Per-probe ray throttling driven by accumulated sample count: young probes get
+  // 4 rays, maturing probes 2, mature probes 1. Keep the sun-shadow budget
+  // complete from the first trace: retrying every short-budget clear ray at
+  // MAX_DDA_STEPS multiplies work across the entire 32^3 cache atlas.
   int rays = prev.a < 8.0 ? 4 : (prev.a < 24.0 ? 2 : 1);
   int radSteps = prev.a >= 4.0 ? 48 : 64;
-  int shadowSteps = prev.a >= 4.0 ? 32 : 48;
+  int shadowSteps = SUN_SHADOW_STEPS;
   bool useFeedback = prev.a >= 2.0;
 
   vec3 sum = vec3(0.0);

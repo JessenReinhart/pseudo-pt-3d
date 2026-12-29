@@ -1,6 +1,7 @@
 // tools/test-shadow-visibility.mjs
-// CPU-only mirror of the GLSL tri-state DDA shadow visibility contract.
-// This checks intended semantics, not shader compilation or GPU execution.
+// CPU mirror of the GLSL tri-state DDA shadow visibility contract, plus
+// source guards for the performance-critical full-grid sunlight budgets.
+// This does not compile shaders or exercise GPU execution.
 // Keep in sync with shaders/pathtrace.frag and shaders/cache_update.frag.
 //
 // Contract:
@@ -11,13 +12,18 @@
 // Callers retry -1 once at MAX_DDA_STEPS. A residual -1 fails closed (shadowed).
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 const GRID = 64;
 const MACRO = 16;
 const MAX_DDA_STEPS = 256;
-const SUN_PRIMARY_STEPS = 72;
-const SUN_SECONDARY_STEPS = 48;
+// 64^3 DDA can visit at most 190 cells on a full diagonal. Use a safe
+// 192-step one-pass budget for all rays that target the edge of the grid.
+const SUN_PRIMARY_STEPS = 192;
+const SUN_SECONDARY_STEPS = 192;
 const SHADOW_STEPS = 160;
+const pathtraceShader = readFileSync(new URL('../shaders/pathtrace.frag', import.meta.url), 'utf8');
+const cacheShader = readFileSync(new URL('../shaders/cache_update.frag', import.meta.url), 'utf8');
 
 function makeWorld() {
   return {
@@ -155,6 +161,14 @@ async function run(name, fn) {
 const origin = [0.5, 0.5, 0.5];
 const diagonal = [1 / Math.sqrt(3), 1 / Math.sqrt(3), 1 / Math.sqrt(3)];
 
+await run('GLSL sunlight uses a single full-grid budget in both paths', () => {
+  assert.match(pathtraceShader, /const int SUN_SHADOW_STEPS = 192;/);
+  assert.match(pathtraceShader, /const int SUN_PRIMARY_STEPS = SUN_SHADOW_STEPS;/);
+  assert.match(pathtraceShader, /const int SUN_SECONDARY_STEPS = SUN_SHADOW_STEPS;/);
+  assert.match(cacheShader, /const int SUN_SHADOW_STEPS = 192;/);
+  assert.match(cacheShader, /int shadowSteps = SUN_SHADOW_STEPS;/);
+});
+
 await run('blocker within budget is blocked', () => {
   const w = makeWorld();
   w.setVoxel(4, 4, 4);
@@ -212,12 +226,13 @@ function makeDenseDiagonal(blocker) {
   return w;
 }
 
-await run('dense diagonal exhausts fast budgets, full budget reaches blocker', () => {
+await run('sun shadow budgets reach distant blockers in one pass', () => {
   const w = makeDenseDiagonal(true);
-  assert.equal(isOccluded(w, origin, diagonal, Infinity, SUN_SECONDARY_STEPS), -1);
-  assert.equal(isOccluded(w, origin, diagonal, Infinity, SUN_PRIMARY_STEPS), -1);
+  assert.equal(isOccluded(w, origin, diagonal, Infinity, SUN_SECONDARY_STEPS), 1);
+  assert.equal(isOccluded(w, origin, diagonal, Infinity, SUN_PRIMARY_STEPS), 1);
   assert.equal(isOccluded(w, origin, diagonal, Infinity, SHADOW_STEPS), -1);
   assert.equal(isOccluded(w, origin, diagonal, Infinity, MAX_DDA_STEPS), 1);
+  assert.equal(shadowVisible(w, origin, diagonal, Infinity, SUN_SECONDARY_STEPS), 0);
 });
 
 await run('dense diagonal without blocker resolves clear at full budget', () => {
@@ -238,4 +253,4 @@ await run('full-budget retry resolves ordinary clear ray in one logical visibili
   assert.equal(shadowVisible(w, origin, diagonal, Infinity, SUN_PRIMARY_STEPS), 1);
 });
 
-process.stdout.write('all 11 shadow visibility tests passed\n');
+process.stdout.write('all 12 shadow visibility tests passed\n');
